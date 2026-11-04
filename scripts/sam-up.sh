@@ -4,10 +4,14 @@
 #   ssh vm.3090 ./sam-up.sh
 #   ./sam-up.sh --watch          keep checking every 30 s and restart if it drops
 #
-# There is one model now, in one container, and everything that segments
-# anything goes through it: the interactor, the tracker propagation and the
-# text-prompt auto-annotator. So this is the one process to check when nothing
-# in Quorum's SAM workspace works.
+# Runtime selection is automatic: when quorum-sam.service is installed this
+# manages the host Python process; otherwise it manages the Docker container.
+# Set SAM_RUNTIME=host or SAM_RUNTIME=docker to force one explicitly.
+#
+# There is one model now, in one process, and everything that segments anything
+# goes through it: the interactor, the tracker propagation and the text-prompt
+# auto-annotator. So this is the one process to check when nothing in Quorum's
+# SAM workspace works.
 #
 # It is `restart: unless-stopped`, so the daemon puts it back after a crash.
 # The cases this covers are the ones it does not: somebody stopped it by hand,
@@ -17,17 +21,40 @@
 set -uo pipefail
 
 NAME="${SAM_CONTAINER:-sam-service}"
-COMPOSE_DIR="${SAM_COMPOSE_DIR:-$HOME/annotation/quorum/plugins/sam/service}"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_DIR="${SAM_COMPOSE_DIR:-$SCRIPT_DIR/../plugins/sam/service}"
+RUNTIME="${SAM_RUNTIME:-auto}"
+HOST_UNIT="${SAM_HOST_UNIT:-quorum-sam.service}"
 PORT="${SAM_PORT:-32950}"
 WAIT="${SAM_WAIT:-300}"          # the model takes ~10 s, but a cold page cache is slower
+
+HOST_MANAGED=0
+if [ "$RUNTIME" = "host" ] || {
+  [ "$RUNTIME" = "auto" ] && systemctl --user cat "$HOST_UNIT" >/dev/null 2>&1
+}; then
+  HOST_MANAGED=1
+fi
 
 say()  { printf '%s\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 bad()  { printf '\033[31m%s\033[0m\n' "$*" >&2; }
 ok()   { printf '\033[32m%s\033[0m\n' "$*"; }
 
-exists()  { docker inspect "$NAME" >/dev/null 2>&1; }
-running() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = "true" ]; }
+exists() {
+  if [ "$HOST_MANAGED" = 1 ]; then
+    systemctl --user cat "$HOST_UNIT" >/dev/null 2>&1
+  else
+    docker inspect "$NAME" >/dev/null 2>&1
+  fi
+}
+
+running() {
+  if [ "$HOST_MANAGED" = 1 ]; then
+    systemctl --user is-active --quiet "$HOST_UNIT"
+  else
+    [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = "true" ]
+  fi
+}
 
 # The address it is published on, which is not always loopback. The compose
 # file publishes on one address — $SAM_BIND — so setting that to the tailnet,
@@ -37,11 +64,25 @@ running() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = 
 # Ask docker where it actually is instead.
 addr() {
   if [ -n "${SAM_HOST:-}" ]; then printf '%s' "$SAM_HOST"; return; fi
+  if [ "$HOST_MANAGED" = 1 ]; then
+    systemctl --user show "$HOST_UNIT" -p Environment --value 2>/dev/null \
+      | tr ' ' '\n' | sed -n 's/^SAM_LISTEN=//p' | head -1 | grep . \
+      || printf '127.0.0.1'
+    return
+  fi
   docker port "$NAME" 8080/tcp 2>/dev/null | head -1 | cut -d: -f1 | grep . \
     || printf '127.0.0.1'
 }
 
 answers() { curl -sf -m 8 "http://$(addr):${PORT}/health" >/dev/null 2>&1; }
+
+tail_logs() {
+  if [ "$HOST_MANAGED" = 1 ]; then
+    journalctl --user -u "$HOST_UNIT" -n 25 --no-pager 2>&1
+  else
+    docker logs --tail 25 "$NAME" 2>&1
+  fi
+}
 
 health() {
   curl -s -m 8 "http://$(addr):${PORT}/health" 2>/dev/null | python3 -c '
@@ -56,6 +97,7 @@ if v:
 print("  busy: %s%s" % (d.get("busy"), "  job " + d["job"] if d.get("job") else ""))
 print("  max objects per category: %s" % d.get("max_objects"))'
   # what this container specifically is holding, which is the model
+  [ "$HOST_MANAGED" = 1 ] && return 0
   local cid; cid="$(docker inspect -f '{{.Id}}' "$NAME" 2>/dev/null | cut -c1-12)"
   [ -n "$cid" ] || return 0
   command -v nvidia-smi >/dev/null || return 0
@@ -75,18 +117,32 @@ wait_for() {
   while [ "$n" -lt "$WAIT" ]; do
     if answers; then printf '\n'; ok "$NAME is answering on $(addr):${PORT}."; return 0; fi
     running || { printf '\n'; bad "$NAME exited while starting:"; \
-                 docker logs --tail 25 "$NAME" 2>&1 | sed 's/^/    /'; return 1; }
+                 tail_logs | sed 's/^/    /'; return 1; }
     printf '.'
     sleep 3
     n=$((n + 3))
   done
   printf '\n'
   bad "$NAME did not answer within ${WAIT}s. Last lines:"
-  docker logs --tail 25 "$NAME" 2>&1 | sed 's/^/    /'
+  tail_logs | sed 's/^/    /'
   return 1
 }
 
 bring_up() {
+  if [ "$HOST_MANAGED" = 1 ]; then
+    if ! exists; then
+      bad "$HOST_UNIT is not installed. Link scripts/quorum-sam.service with systemctl --user."
+      return 2
+    elif running && answers; then
+      ok "$HOST_UNIT is up and answering on $(addr):${PORT}."
+    else
+      warn "$HOST_UNIT is not answering. Starting it."
+      systemctl --user restart "$HOST_UNIT" || { bad "could not start $HOST_UNIT"; return 1; }
+      wait_for || return 1
+    fi
+    return 0
+  fi
+
   if ! exists; then
     warn "$NAME does not exist. Creating it from $COMPOSE_DIR."
     if [ ! -f "$COMPOSE_DIR/docker-compose.yml" ]; then

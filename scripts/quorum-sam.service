@@ -1,0 +1,16 @@
+[Unit]
+Description=Quorum unified SAM 3.1 service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/saba/quorum
+Environment=SAM_LISTEN=100.95.156.1
+Environment=SAM_PORT=32950
+ExecStart=%h/saba/quorum/scripts/sam-host-run.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

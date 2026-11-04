@@ -36,6 +36,15 @@ import urllib.error
 import urllib.request
 
 
+# SAM is an internal service (same host, Docker network, LAN, or tailnet), not
+# an Internet destination.  In particular, Windows' urllib inherits WinINET
+# proxy settings even when `netsh winhttp` says "Direct access".  A shell-only
+# NO_PROXY made this especially confusing: curl worked, Quorum worked until it
+# was restarted from a new PowerShell, then every probe timed out in the proxy.
+# Keep model traffic direct and independent of the launcher's environment.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 class SamError(RuntimeError):
     """The endpoint refused, timed out, or answered something that is not a mask.
 
@@ -100,7 +109,7 @@ class Sam:
             self.url, data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+            with _DIRECT.open(req, timeout=timeout or self.timeout) as r:
                 body = r.read().decode(errors="replace")
         except urllib.error.HTTPError as e:
             detail = (e.read().decode(errors="replace") or "").strip()[:300]
@@ -108,8 +117,8 @@ class Sam:
         except urllib.error.URLError as e:
             raise SamError(
                 f"cannot reach the SAM endpoint at {self.url} ({e.reason}). "
-                f"Is the function deployed, and is this server on the same docker "
-                f"network as its container?")
+                f"Is the service running, and can this machine reach that address "
+                f"over its LAN or tailnet?")
         except TimeoutError:
             raise SamError(f"the SAM endpoint did not answer within {timeout or self.timeout:.0f}s")
         try:

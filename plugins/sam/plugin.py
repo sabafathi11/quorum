@@ -279,8 +279,7 @@ def status(request: Request, fresh: bool = False,
 
 
 def _service_health(url: str) -> dict:
-    import urllib.request
-    with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=5) as r:
+    with client._DIRECT.open(url.rstrip("/") + "/health", timeout=5) as r:
         return json.loads(r.read().decode() or "{}")
 
 

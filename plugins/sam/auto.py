@@ -48,6 +48,10 @@ from pathlib import Path
 
 from quorum.sdk import Cancelled
 
+# Like the interactive client, batch control is always sent to an internal SAM
+# endpoint. Do not let a Windows/desktop HTTP proxy intercept tailnet traffic.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 # Lines the pipeline prints that are worth turning into progress or a note.
 RE_LOADED = re.compile(r"^Video loaded:\s*(\d+)\s*frames")
 RE_WINDOW = re.compile(r"^=== Processing Window: Global Frames (\d+) to (\d+)")
@@ -158,7 +162,7 @@ def _get(url: str, timeout: float = 60.0) -> dict:
 
 def _read(req, timeout: float) -> dict:
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _DIRECT.open(req, timeout=timeout) as r:
             return json.loads(r.read().decode(errors="replace") or "{}")
     except urllib.error.HTTPError as e:
         detail = (e.read().decode(errors="replace") or "").strip()[:300]
@@ -166,7 +170,7 @@ def _read(req, timeout: float) -> dict:
     except urllib.error.URLError as e:
         raise NoService(
             f"cannot reach the SAM service ({e.reason}). It holds the model, so nothing "
-            f"here works without it — check it is up and on the same docker network.")
+            f"here works without it — check it is up and reachable over the LAN or tailnet.")
 
 
 # --------------------------------------------------------------- one stream

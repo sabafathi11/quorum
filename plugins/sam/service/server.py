@@ -58,6 +58,7 @@ GPU = threading.Lock()          # one thing on the card at a time
 CKPT = os.environ.get("SAM_CKPT", "/opt/nuclio/sam/sam3.1_multiplex_fp16.safetensors")
 MAX_OBJECTS = int(os.environ.get("SAM_MAX_OBJECTS", "20"))
 PORT = int(os.environ.get("SAM_PORT", "8080"))
+BIND = os.environ.get("SAM_LISTEN", "0.0.0.0")
 ANNOTATOR = os.environ.get("SAM_ANNOTATOR", "/annotator")
 
 import numpy as np
@@ -599,6 +600,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"sam-service on :{PORT}  one predictor, {vram_mib()}", flush=True)
+    srv = ThreadingHTTPServer((BIND, PORT), Handler)
+    print(f"sam-service on {BIND}:{PORT}  one predictor, {vram_mib()}", flush=True)
     srv.serve_forever()
