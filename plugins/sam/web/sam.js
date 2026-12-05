@@ -273,14 +273,15 @@ export default {
                                                     quiet: true });
       try {
         let key = t?.key;
+        let result;
         if (t) {
-          await post('keyframe', { stream, key, frame, payload });
+          result = await post('keyframe', { stream, key, frame, payload });
           ctx.toast('Mask replaced', `${stream}/${key} at frame ${frame}. Ctrl+Z takes it back.`);
         } else {
           const { key: made } = await ctx.call(
             `/${cap.id}/newkey?stream=${encodeURIComponent(stream)}`);
           key = made;
-          await post('create', {
+          result = await post('create', {
             stream, key, label: S.label || 'person',
             // Two keyframes, the second `outside`: a lone mask with no end
             // would linger to the end of the video as a track nobody drew.
@@ -290,7 +291,12 @@ export default {
           ctx.toast('Track created', `${stream}/${key} — press R to carry it forward.`);
         }
         reset(true);
-        await ctx.reloadLayers();
+        // The masks endpoint tells us exactly which derived layer changed.
+        // Reloading only that layer avoids rebuilding the imported layer's
+        // object index and mask window on low-memory client devices. On the
+        // first edit reloadLayer also refreshes the small layer catalogue so
+        // the newly-created derived layer can be discovered.
+        await ctx.reloadLayer(result?.materialised?.layer_id);
         const made = app().findObject(stream, key);
         if (made) { app().select([made.id], 'set'); app().pulse([made.id], { ms: 1200 }); }
       } catch (e) {

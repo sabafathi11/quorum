@@ -581,7 +581,32 @@ class App {
   // the complete refresh until it is part of this capture's known layout.
   async reloadLayer(layerId) {
     const cap = this.store.get('capture');
-    const layer = cap?.layers?.find((l) => l.id === layerId);
+    if (!cap) return;
+
+    // The first edit creates the derived layer after the capture was opened,
+    // so its metadata is not in `cap.layers` yet. Refresh only the capture
+    // catalogue, keep the already-loaded stream metadata, and then load the
+    // one new layer below. Replacing every LayerData here briefly holds both
+    // the old and new object indexes, which is especially painful on a small
+    // client with a large imported mask layer.
+    let layer = cap.layers?.find((l) => l.id === layerId);
+    if (!layer) {
+      const fresh = await this.api.capture(cap.id);
+      cap.layers = fresh.layers;
+      const vis = { ...this.store.get('layerVis') };
+      for (const l of cap.layers) if (vis[l.id] === undefined) vis[l.id] = true;
+      for (const id of [...this.data.keys()]) {
+        if (!cap.layers.some((l) => l.id === id)) {
+          this.viewport?.renderers.get(id)?.dispose?.();
+          this.viewport?.renderers.delete(id);
+          this.data.delete(id);
+        }
+      }
+      this.store.set({ layerVis: vis });
+      layer = cap.layers.find((l) => l.id === layerId);
+    }
+    // A server response without a materialised layer should not leave the
+    // browser in a half-updated state; retain the old, conservative fallback.
     if (!layer) return this.reloadLayers();
     const d = new LayerData(this.api, layer, cap.streams);
     this.data.set(layer.id, d);
