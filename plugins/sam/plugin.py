@@ -320,7 +320,7 @@ def interact(capture_id: int, request: Request, body: dict = Body(...),
 
     t0 = time.time()
     try:
-        jpeg = frames.one(src, t, roi)
+        jpeg = frames.one(src, stamps, sf, roi)
     except (frames.NoFrame, probe.NoFFmpeg) as e:
         raise HTTPException(409, str(e))
     t_cut = time.time()
@@ -459,8 +459,7 @@ def track(ctx):
     # it lands on a shared GPU: 61 frames of 1920x1080 rather than 61 crops.
     # The fix is a crop that follows the mask between chunks, not this flag.
     ctx.progress(0.05, f"reading {len(want)} frames of {skey}")
-    times = frames.times_of(stamps, want)
-    jpegs = frames.many(src, times, check=ctx.check)
+    jpegs = frames.many(src, stamps, want, check=ctx.check)
 
     # A remote service must not receive a minute of full-resolution frames in
     # one POST: its handler materialises every image tensor on the GPU.  Twelve

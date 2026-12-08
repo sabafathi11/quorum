@@ -197,16 +197,15 @@ MUTATIONS = [
     # instead of by timestamp segments a different picture, writes a mask that
     # looks entirely reasonable, and says nothing.
     ("sam_frame_by_index", "plugins/sam/frames.py",
-     "        out.append(int(stamps[f]) / 1e6)",
-     "        out.append(f / 25.0)",
+     "    targets = [int(stamps[f]) for f in wanted]",
+     "    targets = [f * 40000 for f in wanted]",
      "addressing a frame by index on variable-rate footage lands on a different "
      "picture, and the wrong mask looks exactly like a right one", "py"),
 
-    ("sam_frame_tolerance", "plugins/sam/frames.py",
-     "TOL = 0.002",
-     "TOL = 0.2",
-     "a select tolerance wider than a frame interval matches several frames per "
-     "request, and the run of frames stops meaning what it says", "py"),
+    ("sam_duplicate_timestamp", "plugins/sam/frames.py",
+     "groups[stamp][f - starts[stamp]].read_bytes()",
+     "groups[stamp][0].read_bytes()",
+     "two frames with the same timestamp are different pictures", "py"),
 
     ("sam_seed_overwritten", "plugins/sam/plugin.py",
      '    items = [{"frame": f, "payload": {**p, "outside": 0}}\n'

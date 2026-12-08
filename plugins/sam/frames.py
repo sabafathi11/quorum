@@ -1,47 +1,21 @@
-"""Getting *exactly* the frames a mask was drawn on, as JPEGs.
+"""Extract the original camera frames used by SAM.
 
-This is the load-bearing part of the whole plugin, and the reason it is its own
-file. A mask is `(object, frame, payload)`; the frame number means "this
-camera's own frame N", and every one of these recordings is variable-rate. Ask
-ffmpeg for frame N by index, or by `N / fps`, and on `cam1_20260612_021454.mp4`
-you land on a different picture — SAM then segments whoever is standing there
-instead, and the result is a mask that looks perfectly plausible and is wrong.
-Nothing on screen admits it.
-
-So frames are addressed by **presentation timestamp**, which the core already
-stores per stream (`streams.timestamps`, int64 µs, one per frame) and which is
-the same table `sync_id_ui/prepare.py` built the sync map from. Stream frame N
-is `timestamps[N]`, and that is the only conversion in here.
-
-Two extraction paths, and both are checked rather than trusted:
-
-    one(path, t)        a single frame — `-ss` before `-i`, ~150 ms on a
-                        600 s video, the same trick `quorum.probe.still` uses
-    many(path, ts)      a run of frames — one decode pass with a `select`
-                        filter, because seeking separately for each of 60
-                        frames costs a minute and this costs a second
-
-`many` refuses rather than guesses when ffmpeg hands back the wrong number of
-frames: an off-by-one there would silently shift every propagated mask by one
-frame, which is exactly the failure this file exists to prevent.
+The capture timeline maps to stream frame numbers. A stream frame is identified
+by its presentation timestamp and its position among frames with that timestamp.
+Select the complete group from FFmpeg, verify its size, then use that position
+to pick the correct picture. A timestamp alone cannot identify a duplicate.
 """
 from __future__ import annotations
 
-import glob
-import os
+import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
 
 from quorum import probe
-
-# How close a decoded frame's timestamp must be to the one asked for, in
-# seconds. Frame intervals here are 33–66 ms; a µs-rounded timestamp is out by
-# at most 1 µs. 2 ms is far inside one and far outside the other.
-TOL = 0.002
-
 
 class NoFrame(RuntimeError):
     pass
@@ -70,57 +44,61 @@ def stamps_for(db, stream_id: int) -> np.ndarray | None:
 
 
 # --------------------------------------------------------------- extraction
-def one(path: str | Path, t: float, roi=None, quality: int = 2) -> bytes:
-    """The frame presented at `t` seconds, as JPEG bytes, cropped to `roi`.
-
-    `-ss` before `-i` seeks by keyframe and decodes forward, so this is fast;
-    it also lands on the first frame at or after `t`, which is the frame we
-    asked for as long as `t` is that frame's own timestamp. It is.
-    """
-    vf = _crop(roi) or "null"
-    with tempfile.TemporaryDirectory() as work:
-        out = Path(work) / "f.jpg"
-        _ffmpeg(["-nostdin", "-v", "error", "-y",
-                 "-ss", f"{max(0.0, float(t)):.6f}", "-i", str(path),
-                 "-frames:v", "1", "-vf", vf, "-q:v", str(quality), str(out)], timeout=180)
-        if not out.exists():
-            raise NoFrame(f"no frame at {t:.3f}s in {Path(path).name}")
-        return out.read_bytes()
+def one(path: str | Path, stamps: np.ndarray | None, frame: int,
+        roi=None, quality: int = 2) -> bytes:
+    return many(path, stamps, [frame], roi, quality)[0]
 
 
-def many(path: str | Path, times, roi=None, quality: int = 2,
-         check=None) -> list[bytes]:
-    """The frames presented at each of `times`, in order, as JPEG bytes.
-
-    One decode pass. `-copyts` keeps the source timestamps after the input
-    seek, so the `select` expression still refers to the same numbers we were
-    given; `-to` matters as much as `-ss`, because without it ffmpeg decodes on
-    to EOF after the last frame we wanted, which on a ten-minute video costs
-    more than everything else here put together.
-    """
-    times = [float(t) for t in times]
-    if not times:
+def many(path: str | Path, stamps: np.ndarray | None, frames, roi=None,
+         quality: int = 2, check=None) -> list[bytes]:
+    """Decode once and return the requested stream frames in caller order."""
+    wanted = [int(f) for f in frames]
+    if not wanted:
         return []
-    if len(times) == 1:
-        return [one(path, times[0], roi, quality)]
-    lo, hi = min(times), max(times)
-    sel = "+".join(f"lt(abs(t-{t:.6f})\\,{TOL})" for t in times)
-    vf = sel and f"select='{sel}'"
-    crop = _crop(roi)
-    if crop:
+    times_of(stamps, wanted)  # Validate frame indices before indexing.
+    targets = [int(stamps[f]) for f in wanted]
+    distinct = sorted(set(targets))
+    lo, hi = distinct[0] / 1e6, distinct[-1] / 1e6
+
+    # Seek before the first group so its earlier members are available, even
+    # when only the last member is wanted. Keep absolute source timestamps.
+    seek = ["-seek_timestamp", "1", "-ss", f"{lo - 2:.6f}"] if lo > 2 else []
+    # Match the stored microsecond timestamps. A tolerance can accidentally
+    # select the adjacent frame if its timestamp is close but distinct.
+    select = "+".join(f"eq(pts,{stamp})" for stamp in distinct)
+    vf = f"trim=end={hi + 0.5:.6f},settb=AVTB,select='{select}',showinfo=checksum=0"
+    if crop := _crop(roi):
         vf += f",{crop}"
+
     with tempfile.TemporaryDirectory() as work:
-        _ffmpeg(["-nostdin", "-v", "error", "-y", "-copyts",
-                 "-ss", f"{max(0.0, lo - 2.0):.6f}", "-to", f"{hi + 0.5:.6f}", "-i", str(path),
-                 "-vf", vf, "-fps_mode", "passthrough", "-q:v", str(quality),
-                 "-f", "image2", os.path.join(work, "f%05d.jpg")], timeout=1800, check=check)
-        files = sorted(glob.glob(os.path.join(work, "f*.jpg")))
-        if len(files) != len(times):
-            raise NoFrame(
-                f"asked {Path(path).name} for {len(times)} frames and ffmpeg produced "
-                f"{len(files)} — refusing rather than guessing which is which, because "
-                f"a mask on the wrong frame looks right")
-        return [Path(f).read_bytes() for f in files]
+        out = Path(work)
+        log = _ffmpeg(["-nostdin", "-nostats", "-v", "info", "-y", "-copyts",
+                       *seek, "-i", str(path), "-map", "0:v:0", "-vf", vf,
+                       "-fps_mode", "passthrough", "-q:v", str(quality),
+                       "-f", "image2", str(out / "f%05d.jpg")],
+                      timeout=180 if len(wanted) == 1 else 1800, check=check)
+        files = sorted(out.glob("f*.jpg"), key=lambda f: int(f.stem[1:]))
+        decoded = [int(pts) for pts in re.findall(
+            r"\[Parsed_showinfo_[^\]]+\]\s+n:\s*\d+\s+pts:\s*(-?\d+)\b", log)]
+        if len(decoded) != len(files):
+            raise NoFrame(f"could not match FFmpeg's frames to timestamps in {Path(path).name}")
+
+        groups = {}
+        for stamp, jpeg in zip(decoded, files):
+            groups.setdefault(stamp, []).append(jpeg)
+
+        starts = {}
+        for stamp in distinct:
+            start = int(stamps.searchsorted(stamp, side="left"))
+            end = int(stamps.searchsorted(stamp, side="right"))
+            count = len(groups.get(stamp, []))
+            if count != end - start:
+                raise NoFrame(f"{Path(path).name} has {count} decoded frames at "
+                              f"{stamp / 1e6:.6f}s, expected {end - start}; "
+                              "cannot match them to the stream's frame numbers")
+            starts[stamp] = start
+        return [groups[stamp][f - starts[stamp]].read_bytes()
+                for f, stamp in zip(wanted, targets)]
 
 
 def _crop(roi) -> str:
@@ -130,28 +108,34 @@ def _crop(roi) -> str:
     return f"crop={w}:{h}:{x}:{y}"
 
 
-def _ffmpeg(args: list[str], timeout: int, check=None) -> None:
-    exe = probe._need("ffmpeg")                       # raises NoFFmpeg, readably
-    p = subprocess.Popen([exe, *args], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.PIPE, text=True)
-    try:
-        while p.poll() is None:
-            if check:
+def _ffmpeg(args: list[str], timeout: int, check=None) -> str:
+    exe = probe._need("ffmpeg")
+    deadline = time.monotonic() + timeout
+    # FFmpeg can log a line for every frame. A file keeps it from blocking
+    # on a full pipe while we wait or check whether the job was cancelled.
+    with tempfile.TemporaryFile() as log:
+        p = subprocess.Popen([exe, *args], stdout=subprocess.DEVNULL, stderr=log)
+        try:
+            while p.poll() is None:
+                if check:
+                    check()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise NoFrame(f"ffmpeg did not finish within {timeout}s")
                 try:
-                    check()                            # cooperative cancellation
-                except Exception:
-                    p.terminate()
-                    raise
-            try:
-                p.wait(timeout=0.4)
-            except subprocess.TimeoutExpired:
-                continue
-    finally:
-        if p.poll() is None:
-            p.terminate()
-    if p.returncode != 0:
-        err = (p.stderr.read() if p.stderr else "").strip().splitlines()
-        raise NoFrame(f"ffmpeg failed: {err[-1] if err else p.returncode}")
+                    p.wait(timeout=min(remaining, 0.4) if check else remaining)
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        log.seek(0)
+        output = log.read().decode(errors="replace")
+        if p.returncode != 0:
+            lines = output.strip().splitlines()
+            raise NoFrame(f"ffmpeg failed: {lines[-1] if lines else p.returncode}")
+        return output
 
 
 # --------------------------------------------------------------------- roi

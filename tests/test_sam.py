@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -176,7 +177,7 @@ def test_a_frame_is_fetched_by_timestamp_not_by_index():
         gaps = {int(stamps[i + 1] - stamps[i]) for i in range(len(GREY) - 1)}
         assert len(gaps) > 1, "this fixture is supposed to be variable-rate"
         for n in (0, 3, 11, 17, 23):
-            got = _luma(F.one(v, F.times_of(stamps, [n])[0]))
+            got = _luma(F.one(v, stamps, n))
             assert abs(got - _expected(n)) <= 4, \
                 f"asked for frame {n} (luma ~{_expected(n):.0f}) and got luma {got}"
 
@@ -186,28 +187,36 @@ def test_a_run_of_frames_comes_back_in_order_and_complete():
         v = _make_vfr(Path(tmp))
         stamps = probe.timestamps(v)
         want = [2, 5, 9, 14, 20]
-        jpegs = F.many(v, F.times_of(stamps, want))
+        jpegs = F.many(v, stamps, want)
         assert len(jpegs) == len(want)
         for n, j in zip(want, jpegs):
             got = _luma(j)
             assert abs(got - _expected(n)) <= 4, f"frame {n}: luma {got}, wanted {_expected(n):.0f}"
 
 
-def test_one_frame_and_a_run_of_one_agree():
-    """`many` delegates a single frame to `one`; if the two paths ever disagree
-    a propagation of length 1 would seed itself from a different picture."""
+def test_frames_with_the_same_timestamp_keep_their_own_pictures():
     with tempfile.TemporaryDirectory() as tmp:
-        v = _make_vfr(Path(tmp))
+        v = Path(tmp) / "duplicate.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(_make_vfr()),
+                        "-vf", "setpts=if(eq(N\\,1)\\,0\\,PTS)",
+                        "-c:v", "ffv1", "-fps_mode", "passthrough", str(v)], check=True)
         stamps = probe.timestamps(v)
-        t = F.times_of(stamps, [7])
-        assert _luma(F.one(v, t[0])) == _luma(F.many(v, t)[0])
+        assert stamps[0] == stamps[1] == 0 < stamps[2]
+        assert abs(_luma(F.one(v, stamps, 1)) - _expected(1)) <= 4
+        # Starting on the second duplicate must keep that picture, and
+        # backward tracking must get the frames in the order it requested.
+        for want in ([1, 2, 3], [3, 1, 0]):
+            jpegs = F.many(v, stamps, want)
+            assert len(jpegs) == len(want)
+            for n, jpeg in zip(want, jpegs):
+                assert abs(_luma(jpeg) - _expected(n)) <= 4
 
 
 def test_a_crop_reaches_the_extractor():
     with tempfile.TemporaryDirectory() as tmp:
         v = _make_vfr(Path(tmp))
         stamps = probe.timestamps(v)
-        jpeg = F.one(v, F.times_of(stamps, [6])[0], roi=[0, 0, 32, 32])
+        jpeg = F.one(v, stamps, 6, roi=[0, 0, 32, 32])
         r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
                             "-show_entries", "stream=width,height", "-of", "csv=p=0", "-"],
                            input=jpeg, capture_output=True)
@@ -411,6 +420,7 @@ def test_no_endpoint_configured_names_the_setting():
 
 
 # ---------------------------------------------------- propagation, end to end
+@contextmanager
 def _host(tmp):
     cfg = Config()
     cfg.data_dir = Path(tmp) / "d"
@@ -421,7 +431,11 @@ def _host(tmp):
     for d in (cfg.data_dir, cfg.blob_dir, cfg.upload_dir, cfg.cache_dir):
         d.mkdir(parents=True, exist_ok=True)
     cfg.plugin_paths = [ROOT / "plugins"]
-    return Host(cfg)
+    host = Host(cfg)
+    try:
+        yield host
+    finally:
+        host.db.conn().close()
 
 
 def _capture(host, video: Path, stamps):
@@ -442,10 +456,9 @@ def test_a_propagation_is_one_op_that_writes_real_keyframes():
     """The behaviour the desktop tool's `R` had, plus the thing it did not: the
     whole propagation is a single op, so one Ctrl+Z takes all of it back."""
     from quorum.sdk import JobContext
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, _host(tmp) as host:
         video = _make_vfr(Path(tmp))
         stamps = probe.timestamps(video)[:24]
-        host = _host(tmp)
         cid, lay = _capture(host, video, stamps)
         SAMP = sys.modules["quorum_plugins.sam"]
         M = sys.modules[host.plugins["masks"].module_name]
@@ -486,9 +499,8 @@ def test_a_propagation_is_one_op_that_writes_real_keyframes():
 def test_propagation_sends_small_overlapping_tracker_batches():
     """A 61-frame camera run must not become one GPU-sized endpoint request."""
     from quorum.sdk import JobContext
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, _host(tmp) as host:
         video = _make_vfr(Path(tmp))
-        host = _host(tmp)
         cid, _ = _capture(host, video, probe.timestamps(video)[:24])
         host.plugins["sam"].settings["track_batch_frames"] = 3
         SAMP = sys.modules["quorum_plugins.sam"]
@@ -513,9 +525,8 @@ def test_the_seed_frame_the_person_accepted_is_not_overwritten():
     human looked at and approved is how a tool loses the trust that made them
     press the key."""
     from quorum.sdk import JobContext
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, _host(tmp) as host:
         video = _make_vfr(Path(tmp))
-        host = _host(tmp)
         cid, lay = _capture(host, video, probe.timestamps(video)[:24])
         SAMP = sys.modules["quorum_plugins.sam"]
         srv, url = _serve()
@@ -535,9 +546,8 @@ def test_the_seed_frame_the_person_accepted_is_not_overwritten():
 def test_propagating_a_track_with_no_mask_here_is_refused_with_a_reason():
     from fastapi import HTTPException
     from quorum.sdk import JobContext
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, _host(tmp) as host:
         video = _make_vfr(Path(tmp))
-        host = _host(tmp)
         cid, _ = _capture(host, video, probe.timestamps(video)[:24])
         SAMP = sys.modules["quorum_plugins.sam"]
         try:
@@ -554,9 +564,8 @@ def test_a_new_track_key_is_free_in_every_layer_and_in_the_log():
     class _Req:
         def __init__(self, host):
             self.app = type("a", (), {"state": type("s", (), {"host": host})()})()
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, _host(tmp) as host:
         video = _make_vfr(Path(tmp))
-        host = _host(tmp)
         cid, _ = _capture(host, video, probe.timestamps(video)[:24])
         SAMP = sys.modules["quorum_plugins.sam"]
         req = _Req(host)
