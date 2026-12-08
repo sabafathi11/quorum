@@ -115,6 +115,7 @@ def test_ops_are_append_only_and_ordered():
         ops = host.ops_since(cid, 0)
         assert [o["payload"]["i"] for o in ops] == [0, 1, 2, 3, 4]
         assert host.ops_since(cid, ops[2]["id"]) == ops[3:]
+        host.db.conn().close()
 
 
 def test_doc_store_rejects_a_stale_write():
@@ -137,6 +138,7 @@ def test_doc_store_rejects_a_stale_write():
             pass
         else:
             raise AssertionError("a write against a stale version must be refused")
+        host.db.conn().close()
 
 
 # ---------------------------------------------------------------- the clock
@@ -294,6 +296,75 @@ def test_a_job_is_refused_while_its_plugin_is_missing_what_it_declared():
                        created=0, updated=0)
         assert host.readiness(cid)["voxel_carve"]["ok"] is True
         assert host.blocked("voxel_carve", cid, job="suggest") == ""
+        host.db.conn().close()
+
+
+def test_preparing_video_preserves_irregular_source_timestamps():
+    import subprocess
+    from types import SimpleNamespace
+    import numpy as np
+    from quorum import probe
+
+    if not probe.have_ffmpeg():
+        return
+    with tempfile.TemporaryDirectory() as d:
+        host = _host_with_real_plugins(d)
+        media = sys.modules[host.plugins["media"].module_name]
+        src, dest = Path(d) / "irregular.mkv", Path(d) / "browser.mp4"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+            "testsrc2=size=64x64:rate=30", "-frames:v", "60", "-vf",
+            "setpts=PTS+floor(N/7)*0.013/TB", "-c:v", "libx264", "-bf", "0",
+            "-preset", "ultrafast", "-fps_mode", "passthrough",
+            "-enc_time_base", "1:1000", str(src)], check=True, capture_output=True)
+        before = probe.timestamps(src)
+        assert len(np.unique(np.diff(before))) > 1
+        media._transcode(SimpleNamespace(check=lambda: None), src, dest,
+                         media.RENDITIONS["grid"])
+        after = probe.timestamps(dest)
+        assert len(before) == len(after) == 60
+        assert np.max(np.abs(before - after)) <= 100, (before, after)
+        assert media._alignment(src, dest)["aligned"]
+        host.jobs.pool.shutdown(wait=True)
+        host.db.conn().close()
+
+
+def test_preparing_video_retries_a_rejected_existing_rendition():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as d:
+        host = _host_with_real_plugins(d)
+        media = sys.modules[host.plugins["media"].module_name]
+        cid = host.db.insert("captures", key="retry", name="retry", provider="multiview",
+                             config="{}", layout="{}", n_frames=10, fps=10, created=0)
+        src = Path(d) / "source.mkv"
+        src.write_bytes(b"source")
+        dest = Path(d) / "renditions" / str(cid) / "cam1.grid.mp4"
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"previous rejected rendition")
+        host.db.insert("streams", capture_id=cid, key="cam1", idx=0, name="cam1",
+                       width=64, height=64, n_frames=10, meta="{}",
+                       media=json.dumps({"path": str(src), "renditions": {
+                           "grid": {"path": str(dest), "aligned": False}}}))
+        ctx = SimpleNamespace(params={"capture_id": cid, "which": "grid"},
+                              cfg=host.cfg, db=host.db, host=host,
+                              check=lambda: None, progress=lambda *args: None,
+                              log=lambda *args: None)
+        facts = {"width": 64, "height": 64, "codec": "h264", "size": 1}
+        aligned = {"aligned": True, "t_offset": 0.0, "why": ""}
+        with patch.object(media.probe, "have_ffmpeg", return_value=True), \
+                patch.object(media.probe, "facts", return_value=facts), \
+                patch.object(media, "_alignment", return_value=aligned), \
+                patch.object(media, "_transcode") as encode:
+            result = media.prepare(ctx)
+        assert encode.call_count == 1
+        assert result["made"] == ["cam1/grid"] and result["skipped"] == []
+        registered = json.loads(host.db.one(
+            "SELECT media FROM streams WHERE capture_id=?", cid)["media"])
+        assert registered["renditions"]["grid"]["aligned"]
+        host.jobs.pool.shutdown(wait=True)
+        host.db.conn().close()
 
 
 def test_a_rendition_that_is_not_frame_aligned_is_never_offered():
@@ -311,6 +382,7 @@ def test_a_rendition_that_is_not_frame_aligned_is_never_offered():
                        meta="{}")
         offered = [r["id"] for r in _streams(host, cid)[0]["renditions"]]
         assert offered == ["grid"], offered
+        host.db.conn().close()
 
 
 if __name__ == "__main__":

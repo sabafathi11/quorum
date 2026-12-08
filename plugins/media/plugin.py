@@ -104,7 +104,9 @@ def prepare(ctx):
             n += 1
             spec = RENDITIONS[rid]
             dest = out_dir / f"{st['key']}.{rid}.mp4"
-            if dest.exists() and not force and rends.get(rid, {}).get("path") == str(dest):
+            if (dest.exists() and not force
+                    and rends.get(rid, {}).get("path") == str(dest)
+                    and rends.get(rid, {}).get("aligned") is not False):
                 skipped.append(f"{st['key']}/{rid}")
                 ctx.progress(n / steps, f"{st['key']} {rid}: already there")
                 continue
@@ -172,16 +174,24 @@ def _transcode(ctx, src: Path, dest: Path, spec: dict) -> None:
                               `currentTime` means the same in both. Without it
                               ffmpeg would resample to a constant rate and every
                               frame map derived from the source would be a lie.
+    `-enc_time_base demux`  use the source's timestamp precision. Passthrough
+                            alone still rounds timestamps to encoder frame-rate
+                            ticks, shifting irregularly timed frames.
     `-copyts -start_at_zero`  do not rebase the clock.
     `-movflags +faststart`    the browser can start playing before it has the
                               whole 150 MB file.
     """
     scale = ["-vf", f"scale={spec['w']}:-2"] if spec["w"] else []
     args = ["ffmpeg", "-v", "error", "-y", "-nostdin",
-            "-copyts", "-start_at_zero", "-i", str(src),
+            "-copyts", "-start_at_zero",
+            # Retain damaged/leading frames rather than deleting their places
+            # in the annotation timeline. The alignment check still verifies
+            # every output frame against the source packet timestamps.
+            "-flags", "+output_corrupt", "-flags2", "+showall", "-i", str(src),
             *scale,
             "-c:v", "libx264", "-preset", spec["preset"], "-crf", str(spec["crf"]),
-            "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
+            "-profile:v", "baseline", "-bf", "0",
+            "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-enc_time_base", "demux",
             "-movflags", "+faststart", "-an", str(dest)]
     p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     try:

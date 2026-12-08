@@ -116,8 +116,8 @@ function streams(app) {
         off ? h('button', { class: 'btn sm', onclick: () => set(0) }, 'reset') : null),
       h('div', { class: 'row' },
         h('span', { class: 'hint grow mono' },
-          [media.codec || '?',
-           media.playable ? 'browser-playable' : 'needs a rendition',
+          [`source: ${media.codec || '?'}`,
+           media.playable || rends.length ? 'browser video ready' : 'needs a rendition',
            rends.length ? `renditions: ${rends.join(', ')}` : 'no renditions',
            st.has_timestamps ? '' : 'no timestamps'].filter(Boolean).join(' · ')),
         st.has_timestamps ? null : h('button', {

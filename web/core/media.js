@@ -399,7 +399,10 @@ class Cell {
     v.addEventListener('seeked', ready, { once: true });
     v.addEventListener('loadeddata', () => {
       comp.setTime(v, at);
-      if (v.readyState >= 2 && Math.abs(v.currentTime - at) < 0.25 / comp.fps) ready();
+      // setTime leaves an already-close frame in place, including the exact
+      // tolerance boundary. That same boundary must reveal the decoded video:
+      // otherwise a first frame at t=0 stays transparent forever.
+      if (v.readyState >= 2 && Math.abs(v.currentTime - at) <= 0.25 / comp.fps) ready();
     }, { once: true });
     this.pending = v;
     this.el.append(v);

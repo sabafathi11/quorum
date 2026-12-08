@@ -88,6 +88,7 @@ if ! $PY tests/same_install.py "$QUORUM_URL"; then
   exit 1
 fi
 [ -d tests/node_modules ] || (cd tests && npm i >/dev/null 2>&1)
+run "browser — decoded first-frame visibility" node tests/test_media.mjs
 run "browser — the real client in jsdom, plus whole-dataset invariants" node tests/smoke.mjs
 
 # ---- do the tests have teeth? ------------------------------------------------
