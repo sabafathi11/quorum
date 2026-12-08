@@ -160,7 +160,7 @@ class App {
     mount(main, h('div', {
       style: { position: 'absolute', inset: '0', overflow: 'auto', padding: '28px 32px' },
     },
-      h('div', { style: { maxWidth: '760px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '14px' } },
+      h('div', { class: 'capture-list' },
         h('div', { class: 'row' },
           h('h2', { style: { margin: '0 0 2px', fontSize: '18px' }, class: 'grow' }, 'Captures'),
           h('button', { class: 'btn primary', onclick: () => newCaptureDialog(this) }, 'New capture')),
