@@ -215,7 +215,13 @@ export default {
           field('Start (seconds)', S.start, v => { S.start = v; S.sourceRange = null; }),
           field('End (seconds)', S.end, v => { S.end = v; S.sourceRange = null; }),
           h('div', { class: 'row' }, button('Mark start [', () => mark(false)), button('Mark end ]', () => mark(true)),
-            button('Play interval', run(async () => { interval(); app().setFrame(Math.round(S.start * cap().fps)); S.playInterval = true; ctx.store.set({ playing: true }); }))),
+            button('Play interval', run(async () => {
+              interval();
+              S.playInterval = false;
+              app().setFrame(Math.round(S.start * cap().fps));
+              S.playInterval = true;
+              app().playOn();
+            }))),
           field('Crop context scale', S.crop, v => { S.crop = v; }),
           button('Recognize interval', recognize, !o || S.busy, 'primary'),
           p ? h('div', {}, h('p', { class: 'hint' }, 'Suggested ranking · cosine similarity'),
@@ -243,9 +249,12 @@ export default {
           ...S.downloads.map(path => h('a', { class: 'btn sm', href: ctx.api.exportUrl(path), download: '' }, 'Download dataset zip'))]));
     });
     // Stop playback at the marked endpoint without altering the global Space key.
+    ctx.store.on('playing', () => {
+      if (!ctx.store.get('playing')) S.playInterval = false;
+    });
     ctx.store.on('frame', () => {
       if (ctx.store.get('tool') === 'actions' && ctx.store.get('playing') && S.playInterval && ctx.store.get('frame') >= Number(S.end) * cap().fps) {
-        S.playInterval = false; ctx.store.set({ playing: false });
+        app().pause();
       }
     });
     if (cap()) load();

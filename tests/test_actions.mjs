@@ -16,12 +16,14 @@ const events = new Map(), commands = [], calls = [], jobs = [], completions = []
 const annotations = [];
 const scores = { using_phone: .55, cleaning_table: .2, mopping: .1, cleaning_floor: .08, other: .07 };
 const prompts = Object.fromEntries(Object.keys(scores).map(k => [k, [k]]));
-let inspector;
+let inspector, videoPlaying = false;
 const app = {
   primaryData: () => ({ mapFrame: (s, f) => Math.floor(f / 2), unmapFrame: (s, f) => f * 2 }),
   renderInspector: () => { if (inspector) document.getElementById('inspector').replaceChildren(inspector()); },
   watchJob: (job, done) => completions.push(done),
   setFrame: frame => store.set({ frame }),
+  playOn: () => { store.set({ playing: true }); videoPlaying = true; },
+  pause: () => { store.set({ playing: false }); videoPlaying = false; },
 };
 window.quorum = app;
 const ctx = {
@@ -70,8 +72,16 @@ assert.ok(annotations[0].evidence);
 await click('Play interval');
 assert.equal(store.get('frame'), 20);
 assert.equal(store.get('playing'), true);
+assert.equal(videoPlaying, true, 'interval playback did not start the video');
 store.set({ frame: 60 });
 assert.equal(store.get('playing'), false, 'interval playback did not stop');
+assert.equal(videoPlaying, false, 'the video continued past the interval');
+await click('Play interval');
+app.pause();
+app.playOn();
+store.set({ frame: 61 });
+assert.equal(videoPlaying, true, 'a manually paused interval stopped regular playback');
+app.pause();
 await click('cam1:worker · using_phone');
 assert.ok(document.body.textContent.includes('Edit action interval'));
 await click('Delete');
