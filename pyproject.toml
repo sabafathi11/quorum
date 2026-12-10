@@ -3,10 +3,13 @@ name = "quorum"
 version = "0.1.0"
 description = "A bare multi-view annotation core. Everything you can see is a plugin."
 requires-python = ">=3.11"
-dependencies = ["fastapi>=0.110", "uvicorn[standard]>=0.27", "numpy>=1.24"]
+dependencies = ["fastapi>=0.110", "uvicorn[standard]>=0.27", "numpy>=1.24", "Pillow>=10"]
 
 [project.scripts]
 quorum = "quorum.__main__:main"
+
+[project.optional-dependencies]
+test = ["httpx>=0.27"]
 
 [tool.setuptools.packages.find]
 include = ["quorum*"]

@@ -1,0 +1,16 @@
+[Unit]
+Description=Quorum InternVideo2 action recognition service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/saba/quorum
+Environment=INTERNVIDEO_LISTEN=100.95.156.1
+Environment=INTERNVIDEO_PORT=32951
+ExecStart=%h/saba/quorum/scripts/internvideo-host-run.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

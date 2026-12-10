@@ -39,7 +39,7 @@ WORKDIR /srv/quorum
 
 # Dependencies first, so editing the source does not re-resolve them.
 COPY pyproject.toml ./
-RUN pip install --no-cache-dir "fastapi>=0.110" "uvicorn[standard]>=0.27" "numpy>=1.24"
+RUN pip install --no-cache-dir "fastapi>=0.110" "uvicorn[standard]>=0.27" "numpy>=1.24" "Pillow>=10"
 
 COPY quorum/ ./quorum/
 COPY web/ ./web/

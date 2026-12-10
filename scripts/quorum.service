@@ -1,0 +1,14 @@
+[Unit]
+Description=Quorum annotation server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/saba/quorum
+ExecStart=%h/saba/quorum/.venv/bin/python -m quorum serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

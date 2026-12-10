@@ -23,6 +23,15 @@ media_roots = [".."]
 # plugins_enabled = ["grid_capture", "mask_layer", "identity", "proposals", "cvat_xml"]
 
 # Per-plugin settings arrive as `ctx.settings("key")`.
+# [plugins.actions]
+# InternVideo2 base URL. Only JPEG crops are sent, so no shared disk is needed.
+# url = "http://100.x.y.z:32951"
+# timeout = 180
+# INTERNVIDEO_URL overrides this default. Per-capture overrides can also be
+# saved in Actions → Connection & prompts. Set INTERNVIDEO_TOKEN in the
+# annotation server environment if the model service requires a bearer token.
+# Keep secrets in environment variables; plugin settings appear in manifests.
+
 # [plugins.grid_capture]
 # root = ".."
 # prepared_dir = "../sync_id_ui/data"

@@ -1,0 +1,82 @@
+// Exercise the actual Actions UI, including the source/capture time mapping.
+import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
+import plugin from '../plugins/actions/web/actions.js';
+import { Store } from '../web/core/store.js';
+import { h } from '../web/core/util.js';
+import * as ui from '../web/core/ui.js';
+
+const dom = new JSDOM('<div id="overlays"></div><div id="inspector"></div>', { url: 'http://localhost' });
+for (const k of ['window', 'document', 'Node', 'Event']) globalThis[k] = dom.window[k];
+const object = { id: 9, stream: 'cam1', key: 'worker', first_frame: 0, last_frame: 99 };
+const store = new Store({ capture: { id: 1, fps: 10, n_frames: 200,
+  streams: [{ key: 'cam1', n_frames: 100 }], layout: { cells: [] } },
+  selection: new Set([9]), frame: 20, tool: 'actions', playing: false, jobs: [] });
+const events = new Map(), commands = [], calls = [], jobs = [], completions = [];
+const annotations = [];
+const scores = { using_phone: .55, cleaning_table: .2, mopping: .1, cleaning_floor: .08, other: .07 };
+const prompts = Object.fromEntries(Object.keys(scores).map(k => [k, [k]]));
+let inspector;
+const app = {
+  primaryData: () => ({ mapFrame: (s, f) => Math.floor(f / 2), unmapFrame: (s, f) => f * 2 }),
+  renderInspector: () => { if (inspector) document.getElementById('inspector').replaceChildren(inspector()); },
+  watchJob: (job, done) => completions.push(done),
+  setFrame: frame => store.set({ frame }),
+};
+window.quorum = app;
+const ctx = {
+  h, store, ui: { ...ui, toast: () => {} }, manifest: { provides: { jobs: [{ kind: 'auto', params: {} }] } },
+  api: { cancelJob: async () => {}, exportUrl: path => '/download/' + path },
+  objectOf: () => object, findObject: () => object, entriesAt: () => [],
+  reveal: async (ids, opts) => { store.set({ selection: new Set(ids), frame: opts.frame }); return { shown: ids }; },
+  invalidate() {}, keyColor: () => 'green', undo: async () => {},
+  on: (name, fn) => { events.set(name, fn); }, onOp: fn => events.set('op', fn),
+  emit() {}, registerCommand: c => commands.push(c), registerLaneDecorator() {},
+  registerInspector: (id, fn) => { assert.equal(id, 'actions'); inspector = fn; },
+  call: async (path, opts = {}) => {
+    calls.push({ path, ...opts });
+    if (path.endsWith('/state')) return { annotations: [...annotations], settings: { url: 'http://model:32951', prompts, version: 0 } };
+    if (path.endsWith('/status')) return { ok: true };
+    if (opts.method === 'POST' && path.endsWith('/annotations')) {
+      annotations.push({ id: 'saved', ...opts.body, actor: 'reviewer' }); return {};
+    }
+    if (opts.method === 'DELETE') { annotations.length = 0; return {}; }
+    throw new Error('unexpected request ' + path);
+  },
+  job: async (kind, params) => { jobs.push({ kind, params }); return { job: { id: 'job1' } }; },
+};
+plugin.activate(ctx);
+const flush = async () => { await new Promise(r => setTimeout(r, 5)); };
+const click = async text => {
+  const button = [...document.querySelectorAll('button')].find(b => b.textContent === text);
+  assert.ok(button, 'missing button ' + text); assert.equal(button.disabled, false);
+  button.click(); await flush();
+};
+await flush();
+assert.ok(document.body.textContent.includes('Annotate action interval'));
+assert.ok(commands.some(c => c.keys.includes('[')) && commands.some(c => c.keys.includes(']')));
+await click('Mark start [');
+store.set({ frame: 60 });
+await click('Mark end ]');
+await click('Recognize interval');
+assert.deepEqual(jobs[0], { kind: 'recognize', params: { stream: 'cam1', track: 'worker', start_frame: 10, end_frame: 30, crop_scale: 1.1 } });
+await completions.shift()({ state: 'done', result: { prediction: { label: 'using_phone', evidence: { scores, ranking: Object.keys(scores), frames: [12, 17, 22, 27] } } } });
+assert.ok(document.body.textContent.includes('0.5500'));
+assert.equal(annotations.length, 0, 'model output was saved without review');
+await click('Save reviewed interval');
+assert.equal(annotations.length, 1);
+assert.deepEqual([annotations[0].start_frame, annotations[0].end_frame], [10, 30]);
+assert.ok(annotations[0].evidence);
+await click('Play interval');
+assert.equal(store.get('frame'), 20);
+assert.equal(store.get('playing'), true);
+store.set({ frame: 60 });
+assert.equal(store.get('playing'), false, 'interval playback did not stop');
+await click('cam1:worker · using_phone');
+assert.ok(document.body.textContent.includes('Edit action interval'));
+await click('Delete');
+assert.equal(annotations.length, 0);
+store.set({ selection: new Set() });
+assert.equal([...document.querySelectorAll('button')].find(b => b.textContent === 'Recognize interval').disabled, true);
+console.log('Actions UI passed: source-frame mapping, inference preview, explicit save, edit/delete, interval playback and selection guard.');
+dom.window.close();

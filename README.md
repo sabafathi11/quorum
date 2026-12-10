@@ -39,7 +39,7 @@ Python 3.11 or newer — the config reader is `tomllib`, which is 3.11.
 
 ```bash
 python3 -m venv --system-site-packages .venv
-.venv/bin/pip install fastapi "uvicorn[standard]"      # numpy comes from the system
+.venv/bin/pip install -e .                            # core + image-crop dependencies
 ./run.sh                                               # → http://127.0.0.1:8600
 ```
 
@@ -198,6 +198,14 @@ here for exactly the reason it is refused there.
 | `identity` | tool **Identity**; ops; importer/exporter `consistent_ids`; job `link_gaps` | the only entity that spans streams. Three ops folded into one map. Imports and exports `consistent_ids_<stamp>.json`. |
 | `proposals` | tool **Review** | a queue of pre-built ops with their evidence. Accepting one appends *that* op, attributed to the person who accepted it. |
 | `sam` | tool **SAM**; jobs `track`, `auto` | SAM 3.1, in three sizes: click a person and get a mask now, carry one mask across the next sixty frames, or set four text prompts loose on six ten-minute cameras. The first writes nothing; the other two are jobs you can watch and stop. |
+| `actions` | tool **Actions**; jobs `recognize`, `auto`; exporter `dataset` | Track-linked action intervals with InternVideo2 Stage 2 1B, manual labeling, model previews, batch suggestions for review, and AVA CSV / ActivityNet JSON / CVAT XML exports. |
+
+For action annotation and the Tailscale model service, see
+**[plugins/actions/README.md](plugins/actions/README.md)**. Select a person track,
+mark a time interval in **Actions**, recognize and review it, then save.
+**Scan tracks…** produces review suggestions over selected intervals or all
+person tracks. Each client can configure the remote model URL just as for SAM;
+only cropped frames cross the network.
 
 ## Segmenting with SAM
 
@@ -508,6 +516,7 @@ and no bundler: a plugin is a file the server hands out.
 ## Tests
 
 ```bash
+.venv/bin/pip install -e '.[test]'  # HTTP test client dependency
 tests/run.sh              # unit + property + browser        (~35 s)
 tests/run.sh --quick      # python only, no server needed    (~10 s)
 tests/run.sh --mutants    # …then check the tests can fail   (~90 s)

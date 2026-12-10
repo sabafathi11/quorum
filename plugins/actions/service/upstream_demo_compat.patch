@@ -1,0 +1,73 @@
+diff --git a/InternVideo2/multi_modality/models/__init__.py b/InternVideo2/multi_modality/models/__init__.py
+index 234c694..e83577a 100644
+--- a/InternVideo2/multi_modality/models/__init__.py
++++ b/InternVideo2/multi_modality/models/__init__.py
+@@ -1,11 +1 @@
+-from .internvideo2_clip import InternVideo2_CLIP
+-from .internvideo2_clip_small import InternVideo2_CLIP_small
+-from .internvideo2_stage2_visual import InternVideo2_Stage2_visual
+-from .internvideo2_stage2_audiovisual import InternVideo2_Stage2_audiovisual
+-
+-__all__ = [
+-    'InternVideo2_CLIP',
+-    'InternVideo2_CLIP_small',
+-    'InternVideo2_Stage2_visual', 
+-    'InternVideo2_Stage2_audiovisual'
+-]
++"""Minimal package initializer for the standalone Stage 2 demo."""
+diff --git a/InternVideo2/multi_modality/models/backbones/bert/builder.py b/InternVideo2/multi_modality/models/backbones/bert/builder.py
+index 05031ae..aad7148 100644
+--- a/InternVideo2/multi_modality/models/backbones/bert/builder.py
++++ b/InternVideo2/multi_modality/models/backbones/bert/builder.py
+@@ -27,6 +27,8 @@ def build_bert(model_config, pretrain, checkpoint, encoder_width=None):
+         bert_config.fusion_layer = bert_config.num_hidden_layers
+ 
+     if pretrain:
++        if __import__('os').environ.get('INTERNVIDEO2_SKIP_BERT_PRETRAIN') == '1':
++            return BertForMaskedLM(bert_config)
+         try:
+             text_encoder, loading_info = BertForMaskedLM.from_pretrained(
+                 model_config.text_encoder.pretrained,
+diff --git a/InternVideo2/multi_modality/models/backbones/internvideo2/__init__.py b/InternVideo2/multi_modality/models/backbones/internvideo2/__init__.py
+index 8406a29..a99d6d2 100644
+--- a/InternVideo2/multi_modality/models/backbones/internvideo2/__init__.py
++++ b/InternVideo2/multi_modality/models/backbones/internvideo2/__init__.py
+@@ -1,5 +1 @@
+-from .internvl_clip_vision import internvl_clip_6b
+-from .internvideo2 import pretrain_internvideo2_1b_patch14_224, pretrain_internvideo2_6b_patch14_224
+-from .internvideo2_clip_vision import InternVideo2
+-from .internvideo2_clip_text import LLaMA, Tokenizer
+-from .mobileclip import TextTransformer, ClipTokenizer
+\ No newline at end of file
++from .internvideo2 import pretrain_internvideo2_1b_patch14_224
+diff --git a/InternVideo2/multi_modality/models/backbones/internvideo2/internvideo2.py b/InternVideo2/multi_modality/models/backbones/internvideo2/internvideo2.py
+index fa09ad0..916125d 100644
+--- a/InternVideo2/multi_modality/models/backbones/internvideo2/internvideo2.py
++++ b/InternVideo2/multi_modality/models/backbones/internvideo2/internvideo2.py
+@@ -10,7 +10,10 @@ from functools import partial
+ from einops import rearrange
+ 
+ from .pos_embed import get_3d_sincos_pos_embed, get_2d_sincos_pos_embed, get_1d_sincos_pos_embed, interpolate_pos_embed_internvideo2
+-from .flash_attention_class import FlashAttention
++try:
++    from .flash_attention_class import FlashAttention
++except ImportError:
++    FlashAttention = None
+ 
+ logger = logging.getLogger(__name__)
+ 
+diff --git a/InternVideo2/multi_modality/models/criterions.py b/InternVideo2/multi_modality/models/criterions.py
+index e934e69..37f3cc6 100644
+--- a/InternVideo2/multi_modality/models/criterions.py
++++ b/InternVideo2/multi_modality/models/criterions.py
+@@ -6,8 +6,8 @@ import torch.nn.functional as F
+ from torch import nn
+ 
+ from .utils import allgather_wgrad
+-from ..utils.distributed import get_rank, get_world_size
+-from ..utils.easydict import EasyDict
++from utils.distributed import get_rank, get_world_size
++from utils.easydict import EasyDict
+ 
+ logger = logging.getLogger(__name__)
+ 

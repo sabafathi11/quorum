@@ -15,8 +15,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-PY=.venv/bin/python
-[ -x "$PY" ] || { echo "no .venv — see README.md (Setup)"; exit 1; }
+PY="${QUORUM_PYTHON:-.venv/bin/python}"
+[ -x "$PY" ] || PY="${QUORUM_PYTHON:-python3}"
 
 # Before anything else, and in a second: is the tree what it should be?
 # `mutants.py` edits real source files, and a run that is killed — or one that
@@ -44,6 +44,7 @@ run "unit — core: folds, RLE, op log, doc store" $PY tests/test_core.py
 run "unit — mask editing: cuts, joins, undo, the effective set" $PY tests/test_masks.py
 run "unit — SAM: the codec, the exact frame, one-op propagation" $PY tests/test_sam.py
 run "unit — SAM service: the auto protocol over HTTP" $PY tests/test_service.py
+run "unit — actions: intervals, InternVideo protocol, review and dataset exports" $PY tests/test_actions.py
 run "unit — identity: the Shift+Space walk, per layer" $PY tests/test_identity.py
 run "property — random edit sessions against every invariant" $PY tests/test_props.py
 
@@ -89,6 +90,7 @@ if ! $PY tests/same_install.py "$QUORUM_URL"; then
 fi
 [ -d tests/node_modules ] || (cd tests && npm i >/dev/null 2>&1)
 run "browser — decoded first-frame visibility" node tests/test_media.mjs
+run "browser — action interval annotation workflow" node tests/test_actions.mjs
 run "browser — the real client in jsdom, plus whole-dataset invariants" node tests/smoke.mjs
 
 # ---- do the tests have teeth? ------------------------------------------------

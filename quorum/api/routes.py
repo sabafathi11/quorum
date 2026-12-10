@@ -605,7 +605,13 @@ def post_op(cid: int, request: Request, body: dict = Body(...),
     ns = kind.split(".", 1)[0]
     if ns not in host.plugins:
         raise HTTPException(400, f"no plugin owns ops named {ns}.*")
-    op = host.append_op(cid, kind, body.get("payload") or {}, user["name"], body.get("layer_id"))
+    payload = body.get("payload") or {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "an op payload must be an object")
+    reason = host.validate_op(cid, kind, payload)
+    if reason:
+        raise HTTPException(409, reason)
+    op = host.append_op(cid, kind, payload, user["name"], body.get("layer_id"))
     return {"op": op}
 
 
