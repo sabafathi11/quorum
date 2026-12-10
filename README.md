@@ -52,6 +52,41 @@ Copy `quorum.toml.example` to `quorum.toml` to change ports, auth or where
 plugins are looked for. To run it in a container instead — which is how it runs
 on the box with the GPU — see [In a container](#in-a-container).
 
+### On macOS
+
+The existing `run.sh` works on macOS as well as Linux. Install Python 3.11 or
+newer and FFmpeg, then create a virtual environment and install Quorum. For
+example, with Homebrew:
+
+```bash
+brew install python ffmpeg
+python3 --version                 # must be 3.11 or newer
+python3 -m venv .venv
+.venv/bin/pip install -e .
+./run.sh                          # → http://127.0.0.1:8600
+```
+
+If `python3` still names an older interpreter, use the Python 3.11+ executable
+installed by Homebrew to create the environment. `./run.sh --port 8611` passes
+the port through to Quorum. If the recordings are on the Mac, configure
+`media_roots` in `quorum.toml` to include their directories.
+
+To use the GPU server's models from a separate Quorum installation on the Mac,
+connect both machines to Tailscale and configure the endpoints in `quorum.toml`:
+
+```toml
+[plugins.sam]
+url = "http://100.95.156.1:32950/"
+
+[plugins.actions]
+url = "http://100.95.156.1:32951"
+```
+
+The Mac needs FFmpeg to extract frames; the models run on the GPU server. If
+you open the GPU server's Quorum directly in a browser instead, install neither
+Quorum nor the models on the Mac: visit `http://100.95.156.1:8600` over
+Tailscale and sign in with your Quorum token.
+
 ### On Windows
 
 The core is portable — sqlite, threads, stdlib paths — so the server itself
@@ -65,10 +100,9 @@ py -3.11 -m venv .venv              # no --system-site-packages: see below
 .\run.ps1                           # → http://127.0.0.1:8600
 ```
 
-- **No `--system-site-packages`.** On the lab boxes numpy is inherited from the
-  system python, which is why the line above installs only fastapi and uvicorn.
-  There is no system numpy on Windows, so install the package itself — numpy is
-  already a dependency in `pyproject.toml` — and the venv is complete.
+- **No `--system-site-packages`.** Install the package into the virtual
+  environment; numpy and the other runtime dependencies are declared in
+  `pyproject.toml`.
 - **`.venv\Scripts\python.exe`, not `.venv/bin/python`.** That is the whole
   reason `run.ps1` and `dev.ps1` exist beside `run.sh` and `dev.sh`; they take
   the same arguments (`.\run.ps1 --port 8611`, `.\dev.ps1 start|stop|restart|log`).
