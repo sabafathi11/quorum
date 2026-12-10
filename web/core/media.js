@@ -15,6 +15,7 @@
 //
 // See docs/DESIGN-uploads-time-display.md §3 and §5.
 import { h, clamp } from './util.js';
+import { toast } from './ui.js';
 
 // Promote a cell when it is being shown at more real pixels than the rendition
 // it is using has, with a little slack so a cell sitting on the boundary does
@@ -69,7 +70,7 @@ export class Composition {
       });
       this.mosaic.addEventListener('error', () => {
         this.mosaicBroken = true;
-        this.app.toast('Mosaic unavailable',
+        toast('Mosaic unavailable',
           'Falling back to the cameras themselves — that is the better picture anyway.', 'warn');
         this.mosaic.remove();
         this.mosaic = null;
@@ -144,15 +145,34 @@ export class Composition {
   play(on) {
     const changed = this.playing !== on;
     this.playing = on;
+    if (!on) {
+      for (const video of this.root.querySelectorAll('video')) video.pause();
+      if (changed) this.update();
+      return;
+    }
     const rate = this.app.store.get('speed') || 1;
     const vids = [this.mosaic, ...[...this.cells.values()].map((c) => c.video)].filter(Boolean);
     for (const v of vids) {
       v.playbackRate = rate;
-      if (on) v.play().catch(() => {}); else v.pause();
+      this.startVideo(v);
     }
     // Starting and stopping changes what each cell should be showing — a still
     // appears when you stop to look, and gets out of the way when you play.
-    if (changed) this.update(true);
+    if (changed) this.update();
+  }
+
+  startVideo(video) {
+    // Set the live property as well as the markup default before play(),
+    // including when a rendition becomes ready after the click.
+    video.muted = true;
+    video.play().then(() => {
+      if (!this.playing || !this.root.contains(video)) video.pause();
+    }).catch((error) => {
+      if (!this.playing || error.name === 'AbortError' ||
+          this.masterVideo()?.video !== video || !video.paused) return;
+      this.app.pause();
+      toast('Cannot play video', error.message || 'The browser rejected playback.', 'warn');
+    });
   }
 
   // Whoever is actually decoding drives the frame — deriving it from a
@@ -184,7 +204,7 @@ export class Composition {
     const master = this.masterVideo()?.video;
     for (const c of this.cells.values()) {
       const v = c.video;
-      if (!v || v === master || v.readyState < 2) continue;
+      if (!v || v === master || v.seeking || v.readyState < 2) continue;
       const want = c.timeFor(frame);
       if (want == null) continue;
       const drift = v.currentTime - clamp(want, 0, Math.max(0, (v.duration || 1e9) - 0.001));
@@ -352,10 +372,11 @@ class Cell {
       return;
     }
     if (!force && this.current && this.current.kind === want.kind && this.current.id === want.id) {
+      if (this.pending && this.pending.dataset.rid !== want.id) this.clearPending();
       if (want.kind === 'still') this.refreshStill();
       return;
     }
-    if (want.kind === 'still') { this.clearVideo(); this.current = want; this.refreshStill(); return; }
+    if (want.kind === 'still') { this.clearPending(); this.clearVideo(); this.current = want; this.refreshStill(); return; }
     this.promote(want);
   }
 
@@ -364,10 +385,9 @@ class Cell {
   // screen until the better copy of it is ready to replace it.
   promote(want) {
     if (this.pending?.dataset.rid === want.id) return;
+    this.clearPending();
     const comp = this.comp;
     const cap = comp.capture;
-    const frame = comp.app.store.get('frame');
-    const at = this.timeFor(frame, want);
     const v = h('video', {
       class: 'cell-video', preload: 'auto', playsinline: true, muted: true,
       crossorigin: 'anonymous', draggable: 'false',
@@ -377,7 +397,8 @@ class Cell {
                objectFit: 'fill', opacity: '0' },
     });
     v.addEventListener('error', () => {
-      if (this.pending === v) { this.pending = null; v.remove(); }
+      if (this.pending !== v) return;
+      this.clearPending();
       // A rendition the server promised but cannot serve: drop to a still
       // rather than leaving a hole, and say nothing — the Capture workspace
       // is where a missing file gets explained.
@@ -393,11 +414,13 @@ class Cell {
       this.video = v;
       this.current = { kind: 'video', id: want.id, t_offset: want.t_offset || 0 };
       v.playbackRate = comp.app.store.get('speed') || 1;
-      if (comp.playing) v.play().catch(() => {});
+      if (comp.playing) comp.startVideo(v);
       comp.app.viewport?.invalidate();
     };
     v.addEventListener('seeked', ready, { once: true });
     v.addEventListener('loadeddata', () => {
+      if (this.pending !== v) return;
+      const at = this.timeFor(comp.app.store.get('frame'), want);
       comp.setTime(v, at);
       // setTime leaves an already-close frame in place, including the exact
       // tolerance boundary. That same boundary must reveal the decoded video:
@@ -452,9 +475,10 @@ class Cell {
     if (this.current?.kind === 'still') this.refreshStill();
   }
 
-  clearVideo() { this.video?.remove(); this.video = null; }
+  clearVideo() { this.video?.pause(); this.video?.remove(); this.video = null; }
+  clearPending() { this.pending?.pause(); this.pending?.remove(); this.pending = null; }
   clearStill() { this.still?.remove(); this.still = null; this.stillUrl = null; }
-  clear() { this.clearVideo(); this.clearStill(); this.pending?.remove(); this.pending = null;
+  clear() { this.clearVideo(); this.clearStill(); this.clearPending();
             this.current = { kind: 'none', id: '' }; }
   destroy() { this.clear(); this.el.remove(); }
 }

@@ -214,7 +214,7 @@ export default {
           h('p', { class: 'hint' }, 'Times are capture seconds. Mark the interval during playback; the end is exclusive.'),
           field('Start (seconds)', S.start, v => { S.start = v; S.sourceRange = null; }),
           field('End (seconds)', S.end, v => { S.end = v; S.sourceRange = null; }),
-          h('div', { class: 'row' }, button('Mark start [', () => mark(false)), button('Mark end ]', () => mark(true)),
+          h('div', { class: 'row wrap' }, button('Mark start [', () => mark(false)), button('Mark end ]', () => mark(true)),
             button('Play interval', run(async () => {
               interval();
               S.playInterval = false;
@@ -226,13 +226,14 @@ export default {
           button('Recognize interval', recognize, !o || S.busy, 'primary'),
           p ? h('div', {}, h('p', { class: 'hint' }, 'Suggested ranking · cosine similarity'),
             h('div', { class: 'row wrap' }, ...(p.preview_images || []).map((image, i) =>
-              h('button', { class: 'btn sm', title: `Show source frame ${p.evidence.frames[i]}`,
+              h('button', { class: 'btn action-preview', title: `Show source frame ${p.evidence.frames[i]}`,
+                'aria-label': `Show source frame ${p.evidence.frames[i]}`,
                 onclick: () => app().setFrame(unmap(p.stream, p.evidence.frames[i])) },
                 h('img', { src: `data:image/jpeg;base64,${image}`, alt: `Model crop ${i + 1}`, width: 96, height: 96 })))),
             ...p.evidence.ranking.map(l => ctx.ui.stat(l, p.evidence.scores[l].toFixed(4))),
             h('p', { class: 'hint' }, 'Scores compare these prompts; they are not probabilities. Review the clip before saving.')) : null,
           h('label', { class: 'field' }, 'Action', select), field('Note', S.note, v => { S.note = v; }, 'text', false),
-          h('div', { class: 'row' }, button(S.edit ? 'Update interval' : 'Save reviewed interval', save, !o, 'primary'),
+          h('div', { class: 'row wrap' }, button(S.edit ? 'Update interval' : 'Save reviewed interval', save, !o, 'primary'),
             button('New interval', () => { S.edit = null; S.sourceRange = null; S.note = ''; clearPrediction(); redraw(); }),
             button('Undo', () => ctx.undo('actions.')))]),
         ctx.ui.panel('Auto-annotate', [h('p', { class: 'hint' }, 'Scan selected track intervals or all existing tracks. Review suggestions in the Review tab.'),
