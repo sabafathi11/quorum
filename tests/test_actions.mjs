@@ -16,7 +16,7 @@ const events = new Map(), commands = [], calls = [], jobs = [], completions = []
 const annotations = [];
 const scores = { using_phone: .55, cleaning_table: .2, mopping: .1, cleaning_floor: .08, other: .07 };
 const prompts = Object.fromEntries(Object.keys(scores).map(k => [k, [k]]));
-let inspector, saveError = false, videoPlaying = false;
+let inspector, saveError = false, videoPlaying = false, releaseSave = null;
 const app = {
   primaryData: () => ({ mapFrame: (s, f) => Math.floor(f / 2), unmapFrame: (s, f) => f * 2 }),
   renderInspector: () => { if (inspector) document.getElementById('inspector').replaceChildren(inspector()); },
@@ -41,6 +41,7 @@ const ctx = {
     if (path.endsWith('/status')) return { ok: true };
     if (opts.method === 'POST' && path.endsWith('/annotations')) {
       if (saveError) throw new Error('interval must stay inside track');
+      if (releaseSave) await new Promise(resolve => { releaseSave.resolve = resolve; });
       annotations.push({ id: 'saved', ...opts.body, actor: 'reviewer' }); return {};
     }
     if (opts.method === 'DELETE') { annotations.length = 0; return {}; }
@@ -105,6 +106,32 @@ await click('cam1:worker · using_phone');
 assert.ok(document.body.textContent.includes('Edit action interval'));
 await click('Delete');
 assert.equal(annotations.length, 0);
+assert.ok(document.body.textContent.includes('Annotate action interval'), 'deleting an edited interval must exit edit mode');
+// A slow save must not clear a newer draft after the user changes selection.
+releaseSave = {};
+await click('Save reviewed interval');
+assert.ok(releaseSave.resolve);
+store.set({ selection: new Set() });
+store.set({ selection: new Set([9]) });
+await click('Recognize interval');
+await completions.shift()({ state: 'done', result: { prediction: { stream: 'cam1', track: 'worker', start_frame: 10, end_frame: 30, label: 'mopping', evidence: { scores, ranking: Object.keys(scores), frames: [12, 17, 22, 27] } } } });
+assert.ok(document.body.textContent.includes('Suggested action: mopping'));
+releaseSave.resolve();
+await flush();
+assert.ok(document.body.textContent.includes('Suggested action: mopping'), 'old save cleared the new draft');
+assert.ok(!document.body.textContent.includes('Action interval saved.'), 'old save reported success on the new draft');
+await click('Scan tracks…');
+await click('Start scan');
+assert.equal(jobs.at(-1).kind, 'auto');
+assert.deepEqual(jobs.at(-1).params.tracks, [{ stream: 'cam1', track: 'worker' }]);
+await completions.shift()({ state: 'done', result: { message: 'scan complete' } });
+await click('Export AVA / ActivityNet / CVAT…');
+await click('Export');
+assert.equal(jobs.at(-1).kind, 'export:dataset');
+await completions.shift()({ state: 'done', result: { download_path: 'actions.zip', message: 'ready' } });
+assert.ok(document.querySelector('a[href="/download/actions.zip"]'));
+await click('Check');
+assert.ok(document.body.textContent.includes('Connected · InternVideo2'));
 store.set({ selection: new Set() });
 assert.equal([...document.querySelectorAll('button')].find(b => b.textContent === 'Recognize interval').disabled, true);
 console.log('Actions UI passed: source-frame mapping, inference preview, explicit save, edit/delete, interval playback and selection guard.');

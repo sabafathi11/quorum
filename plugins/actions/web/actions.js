@@ -56,15 +56,19 @@ export default {
     const save = async () => {
       if (S.saving) return;
       S.saving = true; S.saveMessage = ''; redraw();
+      const cid = cap()?.id, selectedId = target()?.id, request = S.request;
+      const sameDraft = () => cap()?.id === cid && target()?.id === selectedId && S.request === request;
       try {
         const body = { ...interval(), label: S.label, note: S.note, ...(S.edit ? { id: S.edit } : {}) };
         if (S.prediction) body.evidence = S.prediction.evidence;
-        await ctx.call(`/${cap().id}/annotations`, { method: 'POST', body });
-        S.edit = null; clearPrediction();
-        S.saveMessage = 'Action interval saved.';
-        await load();
+        await ctx.call(`/${cid}/annotations`, { method: 'POST', body });
+        if (sameDraft()) {
+          S.edit = null; clearPrediction();
+          S.saveMessage = 'Action interval saved.';
+        }
+        if (cap()?.id === cid) await load();
       } catch (e) {
-        S.saveMessage = `Could not save: ${e.message || String(e)}`;
+        if (sameDraft()) S.saveMessage = `Could not save: ${e.message || String(e)}`;
         ctx.toast('Cannot save action interval', e.message || String(e), 'err');
       } finally { S.saving = false; redraw(); }
     };
@@ -266,7 +270,11 @@ export default {
           h('div', { class: 'grow' }, h('button', { class: 'btn sm', onclick: () => choose(a) }, `${a.stream}:${a.track} · ${a.label}`),
             h('div', { class: 'hint' }, `source frames [${a.start_frame}, ${a.end_frame}) · ${a.actor}`),
             a.stale_reason ? h('div', { class: 'hint' }, `Needs review: ${a.stale_reason}`) : null),
-          button('Delete', run(async () => { await ctx.call(`/${cap().id}/annotations/${encodeURIComponent(a.id)}`, { method: 'DELETE' }); await load(); }), false, 'danger')))
+          button('Delete', run(async () => {
+            await ctx.call(`/${cap().id}/annotations/${encodeURIComponent(a.id)}`, { method: 'DELETE' });
+            if (S.edit === a.id) { S.edit = null; S.sourceRange = null; S.note = ''; clearPrediction(); }
+            S.saveMessage = ''; await load();
+          }), false, 'danger')))
           : h('p', { class: 'hint' }, 'No saved action intervals for this selection.')),
         ctx.ui.panel('Dataset export', [button('Export AVA / ActivityNet / CVAT…', exportData),
           h('p', { class: 'hint' }, 'Only reviewed intervals are exported. Unannotated time remains unknown. Downloads are also available in Data → Exports.'),
