@@ -174,7 +174,7 @@ def _transcode(ctx, src: Path, dest: Path, spec: dict) -> None:
                               `currentTime` means the same in both. Without it
                               ffmpeg would resample to a constant rate and every
                               frame map derived from the source would be a lie.
-    `-enc_time_base demux`  use the source's timestamp precision. Passthrough
+    `-enc_time_base -1`     use the source's timestamp precision. Passthrough
                             alone still rounds timestamps to encoder frame-rate
                             ticks, shifting irregularly timed frames.
     `-copyts -start_at_zero`  do not rebase the clock.
@@ -191,7 +191,7 @@ def _transcode(ctx, src: Path, dest: Path, spec: dict) -> None:
             *scale,
             "-c:v", "libx264", "-preset", spec["preset"], "-crf", str(spec["crf"]),
             "-profile:v", "baseline", "-bf", "0",
-            "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-enc_time_base", "demux",
+            "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-enc_time_base", "-1",
             "-movflags", "+faststart", "-an", str(dest)]
     p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     try:

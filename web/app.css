@@ -77,6 +77,8 @@ button,input,select{font:inherit;color:inherit}
 .btn.primary:hover{color:var(--accent-2)}
 .btn.danger{border-color:var(--oxide);color:var(--oxide)}
 .btn.sm{height:22px;padding:0 8px;font-size:12px}
+.btn.action-preview{height:auto;max-width:100%;min-width:0;padding:0;overflow:hidden}
+.action-preview img{display:block;max-width:100%;object-fit:contain}
 .btn.icon{width:26px;padding:0;justify-content:center}
 .btn:focus-visible,.railbtn:focus-visible,.chipbtn:focus-visible{
   outline:2px solid var(--accent);outline-offset:1px}
@@ -187,6 +189,7 @@ kbd{
 .capture-list > .emptystate{position:static}
 
 /* --------------------------------------------------------------- transport */
+.step-back-icon{transform:scaleX(-1)}
 .tl-head{display:flex;align-items:center;gap:10px;padding:6px 12px}
 .tl-lanes{position:relative;height:0;overflow:hidden}
 .tl-lanes canvas{display:block;width:100%;cursor:pointer}
@@ -269,7 +272,7 @@ kbd{
 
 /* ---------------------------------------------------------- first-run guide */
 .guide-root{position:fixed;inset:0;z-index:70;pointer-events:none}
-.guide-scrim{position:absolute;inset:0;background:rgba(5,8,12,.58);pointer-events:auto}
+.guide-scrim{position:absolute;inset:0;background:rgba(5,8,12,.58);pointer-events:none}
 .guide-spotlight{position:fixed;border:2px solid var(--accent);border-radius:7px;
   box-shadow:0 0 0 4px var(--accent-bg),0 0 24px rgba(92,224,122,.45);pointer-events:none}
 .guide-card{position:fixed;width:min(380px,calc(100vw - 24px));padding:16px;

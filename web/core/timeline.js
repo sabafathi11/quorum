@@ -26,6 +26,7 @@ export class Timeline {
     const dirty = () => { this.lanesDirty = true; this.paint(); };
     this.off = [
       this.store.on(['frame'], () => this.paint()),
+      this.store.on(['playing'], () => this.paintPlayback()),
       this.store.on(['selection', 'playing', 'speed'], dirty),
       app.bus.on('data', () => { this.computeSpans(); dirty(); }),
       app.bus.on('display', () => { this.computeSpans(); dirty(); }),
@@ -62,7 +63,9 @@ export class Timeline {
     });
     this.frameMeta = h('span');
     this.counter = h('span', { class: 'mono frame-counter' }, this.frameInput, this.frameMeta);
-    this.playBtn = h('button', { class: 'btn icon', title: 'Play / pause  (Space)', onclick: () => this.app.togglePlay() }, '▶');
+    this.playBtn = h('button', { class: 'btn icon', type: 'button',
+      dataset: { guide: 'transport-play' }, onclick: () => this.app.togglePlay() });
+    this.paintPlayback();
     this.speed = h('select', { class: 'sel', style: { width: '68px' }, onchange: (e) => {
       this.store.set({ speed: parseFloat(e.target.value) });
       this.app.viewport?.play(this.store.get('playing'));
@@ -75,9 +78,11 @@ export class Timeline {
 
     mount(this.el,
       h('div', { class: 'tl-head' },
-        h('button', { class: 'btn icon', title: 'Step back  (←)', onclick: () => this.app.step(-1) }, '◀'),
+        h('button', { class: 'btn icon', title: 'Step back  (←)', 'aria-label': 'Step back one frame',
+          onclick: () => this.app.step(-1) }, h('span', { class: 'step-back-icon', 'aria-hidden': 'true' }, '▸▏')),
         this.playBtn,
-        h('button', { class: 'btn icon', title: 'Step forward  (→)', onclick: () => this.app.step(1) }, '▶'),
+        h('button', { class: 'btn icon', title: 'Step forward  (→)', 'aria-label': 'Step forward one frame',
+          onclick: () => this.app.step(1) }, h('span', { 'aria-hidden': 'true' }, '▸▏')),
         this.counter,
         this.scrub,
         h('span', { class: 'hint' }, 'speed'), this.speed,
@@ -85,7 +90,6 @@ export class Timeline {
       this.laneWrap);
     const transportButtons = this.el.querySelectorAll('.tl-head .btn.icon');
     transportButtons[0].dataset.guide = 'transport-previous';
-    transportButtons[1].dataset.guide = 'transport-play';
     transportButtons[2].dataset.guide = 'transport-next';
     this.showLanes = true;
     this.toggleLanes(true);
@@ -155,6 +159,13 @@ export class Timeline {
     this.maxCount = Math.max(1, ...[...this.spans.values()].flatMap((s) => [Math.max(...s.counts)]));
   }
 
+  paintPlayback() {
+    const playing = this.store.get('playing');
+    this.playBtn.textContent = playing ? '❚❚' : '▶';
+    this.playBtn.title = playing ? 'Pause playback (Space)' : 'Play video (Space)';
+    this.playBtn.setAttribute('aria-label', this.playBtn.title);
+  }
+
   paint() {
     const cap = this.store.get('capture');
     const frame = this.store.get('frame');
@@ -162,7 +173,6 @@ export class Timeline {
     if (document.activeElement !== this.frameInput) this.frameInput.value = frame;
     this.frameMeta.textContent = ` / ${cap.n_frames - 1}   ${timecode(frame, cap.fps)}`;
     this.scrub.value = frame;
-    this.playBtn.textContent = this.store.get('playing') ? '❚❚' : '▶';
     if (!this.showLanes) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);

@@ -726,7 +726,11 @@ class App {
 
   togglePlay() { this.store.get('playing') ? this.pause() : this.playOn(); }
   playOn() { this.store.set({ playing: true }); this.viewport?.play(true); }
-  pause() { if (this.store.get('playing')) { this.store.set({ playing: false }); this.viewport?.play(false); } }
+  pause() {
+    // Stop the media before notifying synchronous UI subscribers.
+    try { this.viewport?.play(false); }
+    finally { this.store.set({ playing: false }); }
+  }
 
   // -------------------------------------------------------------- selection
   // DOOR 3 of 4 (see display.js). Ids that cannot be seen are dropped here, so
