@@ -10,13 +10,13 @@ const dom = new JSDOM('<div id="overlays"></div><div id="inspector"></div>', { u
 for (const k of ['window', 'document', 'Node', 'Event']) globalThis[k] = dom.window[k];
 const object = { id: 9, stream: 'cam1', key: 'worker', first_frame: 0, last_frame: 99 };
 const store = new Store({ capture: { id: 1, fps: 10, n_frames: 200,
-  streams: [{ key: 'cam1', n_frames: 100 }], layout: { cells: [] } },
+  streams: [{ key: 'cam1', n_frames: 100, width: 100, height: 100 }], layout: { cells: [{ stream: 'cam1', x: 0, y: 0, w: 100, h: 100 }] } },
   selection: new Set([9]), frame: 20, tool: 'actions', playing: false, jobs: [] });
 const events = new Map(), commands = [], calls = [], jobs = [], completions = [];
 const annotations = [];
 const scores = { using_phone: .55, cleaning_table: .2, mopping: .1, cleaning_floor: .08, other: .07 };
 const prompts = Object.fromEntries(Object.keys(scores).map(k => [k, [k]]));
-let inspector;
+let inspector, saveError = false;
 const app = {
   primaryData: () => ({ mapFrame: (s, f) => Math.floor(f / 2), unmapFrame: (s, f) => f * 2 }),
   renderInspector: () => { if (inspector) document.getElementById('inspector').replaceChildren(inspector()); },
@@ -27,9 +27,9 @@ window.quorum = app;
 const ctx = {
   h, store, ui: { ...ui, toast: () => {} }, manifest: { provides: { jobs: [{ kind: 'auto', params: {} }] } },
   api: { cancelJob: async () => {}, exportUrl: path => '/download/' + path },
-  objectOf: () => object, findObject: () => object, entriesAt: () => [],
+  objectOf: () => object, findObject: () => object, entriesAt: () => [{ object, payload: { box: [10, 20, 30, 40] } }],
   reveal: async (ids, opts) => { store.set({ selection: new Set(ids), frame: opts.frame }); return { shown: ids }; },
-  invalidate() {}, keyColor: () => 'green', undo: async () => {},
+  toast() {}, invalidate() {}, keyColor: () => 'green', undo: async () => {},
   on: (name, fn) => { events.set(name, fn); }, onOp: fn => events.set('op', fn),
   emit() {}, registerCommand: c => commands.push(c), registerLaneDecorator() {},
   registerInspector: (id, fn) => { assert.equal(id, 'actions'); inspector = fn; },
@@ -38,6 +38,7 @@ const ctx = {
     if (path.endsWith('/state')) return { annotations: [...annotations], settings: { url: 'http://model:32951', prompts, version: 0 } };
     if (path.endsWith('/status')) return { ok: true };
     if (opts.method === 'POST' && path.endsWith('/annotations')) {
+      if (saveError) throw new Error('interval must stay inside track');
       annotations.push({ id: 'saved', ...opts.body, actor: 'reviewer' }); return {};
     }
     if (opts.method === 'DELETE') { annotations.length = 0; return {}; }
@@ -60,13 +61,31 @@ store.set({ frame: 60 });
 await click('Mark end ]');
 await click('Recognize interval');
 assert.deepEqual(jobs[0], { kind: 'recognize', params: { stream: 'cam1', track: 'worker', start_frame: 10, end_frame: 30, crop_scale: 1.1 } });
-await completions.shift()({ state: 'done', result: { prediction: { label: 'using_phone', evidence: { scores, ranking: Object.keys(scores), frames: [12, 17, 22, 27] } } } });
+await completions.shift()({ state: 'done', result: { prediction: { stream: 'cam1', track: 'worker', start_frame: 10, end_frame: 30, label: 'using_phone', evidence: { scores, ranking: Object.keys(scores), frames: [12, 17, 22, 27] } } } });
 assert.ok(document.body.textContent.includes('0.5500'));
 assert.equal(annotations.length, 0, 'model output was saved without review');
+assert.ok(document.body.textContent.includes('Suggested action: using phone'));
+store.set({ frame: 20 });
+const drawn = [];
+const g = { save() {}, restore() {}, fillRect() {}, measureText: t => ({ width: t.length }), fillText: t => drawn.push(t) };
+events.get('drawn')({ g, view: { scale: 1 } });
+assert.ok(drawn.includes('using phone (suggested)'));
+saveError = true;
+await click('Save reviewed interval');
+assert.ok(document.body.textContent.includes('Could not save: interval must stay inside track'));
+assert.equal(annotations.length, 0);
+saveError = false;
 await click('Save reviewed interval');
 assert.equal(annotations.length, 1);
 assert.deepEqual([annotations[0].start_frame, annotations[0].end_frame], [10, 30]);
 assert.ok(annotations[0].evidence);
+assert.ok(document.body.textContent.includes('Action interval saved.'));
+assert.ok(document.body.textContent.includes('Current action: using phone'));
+drawn.length = 0;
+store.set({ tool: 'inspect' });
+events.get('drawn')({ g, view: { scale: 1 } });
+assert.ok(drawn.includes('using phone'), 'saved action should be visible outside Actions tool');
+store.set({ tool: 'actions' });
 await click('Play interval');
 assert.equal(store.get('frame'), 20);
 assert.equal(store.get('playing'), true);

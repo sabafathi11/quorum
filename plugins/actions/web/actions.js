@@ -6,7 +6,7 @@ export default {
     const cap = () => ctx.store.get('capture');
     const S = { annotations: [], settings: null, status: null, start: 0, end: 5,
       label: 'using_phone', note: '', edit: null, prediction: null, busy: false,
-      crop: 1.1, downloads: [], request: 0 };
+      crop: 1.1, downloads: [], request: 0, loadRequest: 0, saveMessage: '', saving: false };
     const redraw = () => { app().renderInspector(); ctx.invalidate();
       if (ctx.timeline) ctx.timeline.lanesDirty = true; };
     const target = () => {
@@ -20,9 +20,10 @@ export default {
     const load = async () => {
       const cid = cap()?.id;
       if (!cid) return;
+      const request = ++S.loadRequest;
       try {
         const r = await ctx.call(`/${cid}/state`, { quiet: true });
-        if (cap()?.id !== cid) return;
+        if (cap()?.id !== cid || request !== S.loadRequest) return;
         S.annotations = r.annotations; S.settings = r.settings;
         redraw();
       } catch (e) { ctx.toast('Cannot load actions', e.message, 'err'); }
@@ -52,12 +53,21 @@ export default {
     const run = fn => async () => {
       try { await fn(); } catch (e) { ctx.toast('Actions', e.message || String(e), 'err'); }
     };
-    const save = run(async () => {
-      const body = { ...interval(), label: S.label, note: S.note, ...(S.edit ? { id: S.edit } : {}) };
-      if (S.prediction) body.evidence = S.prediction.evidence;
-      await ctx.call(`/${cap().id}/annotations`, { method: 'POST', body });
-      S.edit = null; clearPrediction(); await load();
-    });
+    const save = async () => {
+      if (S.saving) return;
+      S.saving = true; S.saveMessage = ''; redraw();
+      try {
+        const body = { ...interval(), label: S.label, note: S.note, ...(S.edit ? { id: S.edit } : {}) };
+        if (S.prediction) body.evidence = S.prediction.evidence;
+        await ctx.call(`/${cap().id}/annotations`, { method: 'POST', body });
+        S.edit = null; clearPrediction();
+        S.saveMessage = 'Action interval saved.';
+        await load();
+      } catch (e) {
+        S.saveMessage = `Could not save: ${e.message || String(e)}`;
+        ctx.toast('Cannot save action interval', e.message || String(e), 'err');
+      } finally { S.saving = false; redraw(); }
+    };
     const watch = (job, onDone) => {
       const cid = cap().id;
       app().watchJob(job, async j => {
@@ -158,7 +168,7 @@ export default {
       else S.playInterval = false;
     });
     ctx.onOp(op => { if (['actions.', 'masks.', 'ignore_zones.'].some(prefix => op.kind?.startsWith(prefix))) load(); });
-    ctx.store.on('selection', () => { S.edit = null; S.sourceRange = null; clearPrediction(); redraw(); });
+    ctx.store.on('selection', () => { S.saveMessage = ''; S.edit = null; S.sourceRange = null; clearPrediction(); redraw(); });
     ctx.registerCommand({ id: 'mark-start', title: 'Mark action start', keys: ['['], tool: 'actions', run: () => mark(false) });
     ctx.registerCommand({ id: 'mark-end', title: 'Mark action end', keys: [']'], tool: 'actions', run: () => mark(true) });
 
@@ -177,19 +187,27 @@ export default {
       }
     });
     ctx.on('drawn', ({ g, view }) => {
-      if (ctx.store.get('tool') !== 'actions') return;
       const frame = ctx.store.get('frame');
       for (const entry of ctx.entriesAt(frame)) {
         const o = entry.object;
         const labels = S.annotations.filter(a => !a.stale_reason && a.stream === o.stream && a.track === o.key &&
           a.start_frame <= map(o.stream, frame) && map(o.stream, frame) < a.end_frame).map(a => a.label);
+        const p = S.prediction;
+        if (p && target()?.id === o.id && p.stream === o.stream && p.track === o.key &&
+            p.start_frame <= map(o.stream, frame) && map(o.stream, frame) < p.end_frame)
+          labels.push(`${S.label} (suggested)`);
         if (!labels.length || !entry.payload?.box) continue;
         const cell = cap().layout?.cells?.find(c => c.stream === o.stream);
         if (!cell) continue;
         const [x, y] = entry.payload.box;
         const st = cap().streams.find(s => s.key === o.stream);
-        g.save(); g.fillStyle = '#65e3bd'; g.font = `${12 / view.scale}px sans-serif`;
-        g.fillText(labels.join(', '), cell.x + x * cell.w / st.width, cell.y + y * cell.h / st.height - 5 / view.scale); g.restore();
+        if (!st?.width || !st?.height) continue;
+        const text = [...new Set(labels)].map(l => l.replaceAll('_', ' ')).join(', ');
+        const tx = cell.x + x * cell.w / st.width, ty = cell.y + y * cell.h / st.height;
+        g.save(); g.font = `${12 / view.scale}px sans-serif`;
+        g.fillStyle = 'rgba(0,0,0,.8)';
+        g.fillRect(tx, ty, g.measureText(text).width + 8 / view.scale, 18 / view.scale);
+        g.fillStyle = '#65e3bd'; g.fillText(text, tx + 4 / view.scale, ty + 13 / view.scale); g.restore();
       }
     });
 
@@ -201,16 +219,20 @@ export default {
           oninput: e => { change(e.target.value); if (invalidates) clearPrediction(); } }));
       const labels = Object.keys(S.settings?.prompts || { using_phone: [], cleaning_table: [], mopping: [], cleaning_floor: [], other: [] });
       if (!labels.includes(S.label)) labels.push(S.label);
-      const select = h('select', { onchange: e => { S.label = e.target.value; } },
+      const select = h('select', { onchange: e => { S.label = e.target.value; ctx.invalidate(); } },
         ...labels.map(l => h('option', { value: l, selected: l === S.label }, l.replaceAll('_', ' '))));
       const live = (ctx.store.get('jobs') || []).filter(j => j.plugin === 'actions' && ['queued', 'running'].includes(j.state));
       const current = S.annotations.filter(a => !o || a.stream === o.stream && a.track === o.key);
       const p = S.prediction;
+      const frame = ctx.store.get('frame');
+      const active = o ? current.filter(a => !a.stale_reason && a.start_frame <= map(o.stream, frame) && map(o.stream, frame) < a.end_frame) : [];
       return h('div', {},
         ctx.ui.panel('InternVideo2', [h('div', { class: 'hint' }, S.status?.ok ? 'Connected · InternVideo2 Stage 2 1B' : S.status?.why || 'Configure and check the model service.'),
           h('div', { class: 'row' }, button('Connection & prompts', configure), button('Check', check))]),
         ctx.ui.panel(S.edit ? 'Edit action interval' : 'Annotate action interval', [
           h('div', { class: 'hint' }, o ? `${o.stream} · track ${o.key}` : 'Select one track in the video (Alt-click).'),
+          o ? h('p', {}, active.length ? `Current action: ${active.map(a => a.label.replaceAll('_', ' ')).join(', ')}` : 'No saved action at the current frame.') : null,
+          p ? h('p', {}, `Suggested action: ${p.label.replaceAll('_', ' ')} · review before saving`) : null,
           h('p', { class: 'hint' }, 'Times are capture seconds. Mark the interval during playback; the end is exclusive.'),
           field('Start (seconds)', S.start, v => { S.start = v; S.sourceRange = null; }),
           field('End (seconds)', S.end, v => { S.end = v; S.sourceRange = null; }),
@@ -226,9 +248,10 @@ export default {
             ...p.evidence.ranking.map(l => ctx.ui.stat(l, p.evidence.scores[l].toFixed(4))),
             h('p', { class: 'hint' }, 'Scores compare these prompts; they are not probabilities. Review the clip before saving.')) : null,
           h('label', { class: 'field' }, 'Action', select), field('Note', S.note, v => { S.note = v; }, 'text', false),
-          h('div', { class: 'row' }, button(S.edit ? 'Update interval' : 'Save reviewed interval', save, !o, 'primary'),
+          h('div', { class: 'row' }, button(S.saving ? 'Saving…' : S.edit ? 'Update interval' : 'Save reviewed interval', save, !o || S.saving, 'primary'),
             button('New interval', () => { S.edit = null; S.sourceRange = null; S.note = ''; clearPrediction(); redraw(); }),
-            button('Undo', () => ctx.undo('actions.')))]),
+            button('Undo', () => ctx.undo('actions.'))),
+          S.saveMessage ? h('p', { class: 'hint', role: 'status' }, S.saveMessage) : null]),
         ctx.ui.panel('Auto-annotate', [h('p', { class: 'hint' }, 'Scan selected track intervals or all existing tracks. Review suggestions in the Review tab.'),
           button('Scan tracks…', auto), ...live.map(j => h('div', {}, h('p', {}, `${Math.round(j.progress * 100)}% · ${j.message}`),
             button('Stop', () => ctx.api.cancelJob(j.id))))]),
@@ -243,7 +266,12 @@ export default {
           ...S.downloads.map(path => h('a', { class: 'btn sm', href: ctx.api.exportUrl(path), download: '' }, 'Download dataset zip'))]));
     });
     // Stop playback at the marked endpoint without altering the global Space key.
+    let activeKey = '';
     ctx.store.on('frame', () => {
+      const o = target(), f = ctx.store.get('frame');
+      const key = o ? S.annotations.filter(a => !a.stale_reason && a.stream === o.stream && a.track === o.key &&
+        a.start_frame <= map(o.stream, f) && map(o.stream, f) < a.end_frame).map(a => a.id).join('|') : '';
+      if (key !== activeKey) { activeKey = key; app().renderInspector(); }
       if (ctx.store.get('tool') === 'actions' && ctx.store.get('playing') && S.playInterval && ctx.store.get('frame') >= Number(S.end) * cap().fps) {
         S.playInterval = false; ctx.store.set({ playing: false });
       }
