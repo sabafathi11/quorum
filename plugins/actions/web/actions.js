@@ -6,7 +6,7 @@ export default {
     const cap = () => ctx.store.get('capture');
     const S = { annotations: [], settings: null, status: null, start: 0, end: 5,
       label: 'using_phone', note: '', edit: null, prediction: null, busy: false,
-      crop: 1.1, downloads: [], request: 0, loadRequest: 0, saveMessage: '', saving: false };
+      crop: 1.1, downloads: [], request: 0, loadRequest: 0, saveMessage: '', saving: false, byTrack: new Map() };
     const redraw = () => { app().renderInspector(); ctx.invalidate();
       if (ctx.timeline) ctx.timeline.lanesDirty = true; };
     const target = () => {
@@ -17,6 +17,16 @@ export default {
     const map = (stream, f) => data()?.mapFrame(stream, f) ?? f;
     const unmap = (stream, f) => data()?.unmapFrame(stream, f) ?? f;
     const clearPrediction = () => { S.prediction = null; S.request++; };
+    const trackKey = (stream, track) => JSON.stringify([stream, track]);
+    const indexAnnotations = () => {
+      S.byTrack = new Map();
+      for (const a of S.annotations) {
+        const key = trackKey(a.stream, a.track);
+        if (!S.byTrack.has(key)) S.byTrack.set(key, []);
+        S.byTrack.get(key).push(a);
+      }
+    };
+    const forTrack = o => S.byTrack.get(trackKey(o.stream, o.key)) || [];
     const load = async () => {
       const cid = cap()?.id;
       if (!cid) return;
@@ -24,7 +34,7 @@ export default {
       try {
         const r = await ctx.call(`/${cid}/state`, { quiet: true });
         if (cap()?.id !== cid || request !== S.loadRequest) return;
-        S.annotations = r.annotations; S.settings = r.settings;
+        S.annotations = r.annotations; S.settings = r.settings; indexAnnotations();
         redraw();
       } catch (e) { ctx.toast('Cannot load actions', e.message, 'err'); }
     };
@@ -160,7 +170,7 @@ export default {
     let opened = null;
     ctx.on('capture', () => {
       if (opened !== cap()?.id) {
-        opened = cap()?.id; S.annotations = []; S.settings = null; S.status = null; S.downloads = [];
+        opened = cap()?.id; S.annotations = []; indexAnnotations(); S.settings = null; S.status = null; S.downloads = [];
         S.edit = null; S.sourceRange = null; S.start = 0; S.end = Math.min(5, cap().n_frames / cap().fps);
         S.busy = false; clearPrediction();
       }
@@ -191,14 +201,16 @@ export default {
       }
     });
     ctx.on('drawn', ({ g, view }) => {
-      const frame = ctx.store.get('frame');
+      if (!S.annotations.length && !S.prediction) return;
+      const frame = ctx.store.get('frame'), selected = S.prediction ? target() : null;
       for (const entry of ctx.entriesAt(frame)) {
         const o = entry.object;
-        const labels = S.annotations.filter(a => !a.stale_reason && a.stream === o.stream && a.track === o.key &&
-          a.start_frame <= map(o.stream, frame) && map(o.stream, frame) < a.end_frame).map(a => a.label);
+        const sourceFrame = map(o.stream, frame);
+        const labels = forTrack(o).filter(a => !a.stale_reason &&
+          a.start_frame <= sourceFrame && sourceFrame < a.end_frame).map(a => a.label);
         const p = S.prediction;
-        if (p && target()?.id === o.id && p.stream === o.stream && p.track === o.key &&
-            p.start_frame <= map(o.stream, frame) && map(o.stream, frame) < p.end_frame)
+        if (p && selected?.id === o.id && p.stream === o.stream && p.track === o.key &&
+            p.start_frame <= sourceFrame && sourceFrame < p.end_frame)
           labels.push(`${S.label} (suggested)`);
         if (!labels.length || !entry.payload?.box) continue;
         const cell = cap().layout?.cells?.find(c => c.stream === o.stream);
@@ -226,7 +238,7 @@ export default {
       const select = h('select', { onchange: e => { S.label = e.target.value; ctx.invalidate(); } },
         ...labels.map(l => h('option', { value: l, selected: l === S.label }, l.replaceAll('_', ' '))));
       const live = (ctx.store.get('jobs') || []).filter(j => j.plugin === 'actions' && ['queued', 'running'].includes(j.state));
-      const current = S.annotations.filter(a => !o || a.stream === o.stream && a.track === o.key);
+      const current = o ? forTrack(o) : S.annotations;
       const p = S.prediction;
       const frame = ctx.store.get('frame');
       const active = o ? current.filter(a => !a.stale_reason && a.start_frame <= map(o.stream, frame) && map(o.stream, frame) < a.end_frame) : [];
@@ -287,7 +299,7 @@ export default {
     });
     ctx.store.on('frame', () => {
       const o = target(), f = ctx.store.get('frame');
-      const key = o ? S.annotations.filter(a => !a.stale_reason && a.stream === o.stream && a.track === o.key &&
+      const key = o ? forTrack(o).filter(a => !a.stale_reason &&
         a.start_frame <= map(o.stream, f) && map(o.stream, f) < a.end_frame).map(a => a.id).join('|') : '';
       if (key !== activeKey) { activeKey = key; app().renderInspector(); }
       if (ctx.store.get('tool') === 'actions' && ctx.store.get('playing') && S.playInterval && ctx.store.get('frame') >= Number(S.end) * cap().fps) {

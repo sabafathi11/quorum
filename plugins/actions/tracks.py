@@ -70,8 +70,12 @@ def annotation_spans(host, cid, o, st, shapes):
         return visible_spans(o, st, shapes)
     cuts = sorted({s["frame"] for s in shapes} | {int(f) for f in zone_keys})
     filtered = []
+    shape_index = 0
+    prior = None
     for f in cuts:
-        prior = next((s for s in reversed(shapes) if s["frame"] <= f), None)
+        while shape_index < len(shapes) and shapes[shape_index]["frame"] <= f:
+            prior = shapes[shape_index]
+            shape_index += 1
         if prior is None:
             continue
         ignored = mod.contains(mod.zone_from_state(zones, st["key"], f), prior["payload"])

@@ -16,7 +16,7 @@ const events = new Map(), commands = [], calls = [], jobs = [], completions = []
 const annotations = [];
 const scores = { using_phone: .55, cleaning_table: .2, mopping: .1, cleaning_floor: .08, other: .07 };
 const prompts = Object.fromEntries(Object.keys(scores).map(k => [k, [k]]));
-let inspector, saveError = false, videoPlaying = false, releaseSave = null;
+let inspector, saveError = false, videoPlaying = false, releaseSave = null, entriesCalls = 0;
 const app = {
   primaryData: () => ({ mapFrame: (s, f) => Math.floor(f / 2), unmapFrame: (s, f) => f * 2 }),
   renderInspector: () => { if (inspector) document.getElementById('inspector').replaceChildren(inspector()); },
@@ -29,7 +29,7 @@ window.quorum = app;
 const ctx = {
   h, store, ui: { ...ui, toast: () => {} }, manifest: { provides: { jobs: [{ kind: 'auto', params: {} }] } },
   api: { cancelJob: async () => {}, exportUrl: path => '/download/' + path },
-  objectOf: () => object, findObject: () => object, entriesAt: () => [{ object, payload: { box: [10, 20, 30, 40] } }],
+  objectOf: () => object, findObject: () => object, entriesAt: () => { entriesCalls++; return [{ object, payload: { box: [10, 20, 30, 40] } }]; },
   reveal: async (ids, opts) => { store.set({ selection: new Set(ids), frame: opts.frame }); return { shown: ids }; },
   toast() {}, invalidate() {}, keyColor: () => 'green', undo: async () => {},
   on: (name, fn) => { events.set(name, fn); }, onOp: fn => events.set('op', fn),
@@ -58,6 +58,8 @@ const click = async text => {
 };
 await flush();
 assert.ok(document.body.textContent.includes('Annotate action interval'));
+events.get('drawn')({ g: {}, view: { scale: 1 } });
+assert.equal(entriesCalls, 0, 'an empty action overlay should not scan visible tracks');
 assert.ok(commands.some(c => c.keys.includes('[')) && commands.some(c => c.keys.includes(']')));
 await click('Mark start [');
 store.set({ frame: 60 });

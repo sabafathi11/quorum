@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 from fastapi import Depends, Request
@@ -87,11 +88,11 @@ def fold(ops: list[dict]) -> dict:
 def state_for(host, capture_id: int) -> dict:
     ops = [o for o in host.ops_since(capture_id, 0) if o["kind"].startswith("identity.")]
     assign = fold(ops)
-    cids = sorted({c for m in assign.values() for c in m.values() if c != OUTSIDE})
+    counts = Counter(c for m in assign.values() for c in m.values())
+    cids = sorted(c for c in counts if c != OUTSIDE)
     return {"assignments": assign, "lastOp": ops[-1]["id"] if ops else 0,
             "cids": cids, "nextCid": (max(cids) + 1) if cids else 1,
-            "counts": {str(c): sum(1 for m in assign.values() for v in m.values() if v == c)
-                       for c in cids + [OUTSIDE]}}
+            "counts": {str(c): counts[c] for c in cids + [OUTSIDE]}}
 
 
 @PLUGIN.route.get("/{capture_id}/state")
@@ -300,12 +301,15 @@ def scan(host, capture_id: int, layer_id: int = 0, frame: int = 0,
                 if not hidden(skey, s[3], lid) and s[2] not in excluded)
     fmaps = _frame_maps(host, capture_id)
     ignore = host.plugins.get("ignore_zones")
-    ignored_at = None
+    ignore_mod = None
+    zones = {}
     if ignore is not None:
         try:
-            ignored_at = sys.modules[ignore.module_name].ignored_object
+            ignore_mod = sys.modules[ignore.module_name]
         except Exception:
             pass
+        if ignore_mod is not None:
+            zones = ignore_mod.state_for(host, capture_id)["zones"]
     n_frames = host.db.scalar("SELECT n_frames FROM captures WHERE id=?", capture_id) or 0
 
     # Every span, in capture frames. searchsorted inverts a nondecreasing map.
@@ -348,15 +352,25 @@ def scan(host, capture_id: int, layer_id: int = 0, frame: int = 0,
             continue
         unset = []
         by_cid: dict[tuple, list] = {}
+        # All tracks in one stream share a zone at this frame. Resolve it once,
+        # and do not query shape payloads at all when there is no active zone.
+        zone_at_mark = {}
         for (_, _, skey, oid, okey) in live.values():
             # Ignore zones are defined in a stream's source-frame coordinates;
             # the walk is in capture frames, so map before asking the shared
             # exact-pixel predicate. A zone never deletes an identity — it
             # only says this occurrence is out of scope for review.
-            fm = fmaps.get(skey)
-            sf = int(fm[min(m, len(fm) - 1)]) if fm is not None and len(fm) else m
-            if ignored_at and ignored_at(host, capture_id, skey, oid, sf):
-                continue
+            if ignore_mod and zones.get(skey):
+                if skey not in zone_at_mark:
+                    fm = fmaps.get(skey)
+                    sf = int(fm[min(m, len(fm) - 1)]) if fm is not None and len(fm) else m
+                    zone_at_mark[skey] = (sf, ignore_mod.zone_from_state(zones, skey, sf))
+                sf, zone = zone_at_mark[skey]
+                if zone:
+                    row = host.db.one("SELECT payload, outside FROM shapes WHERE object_id=? AND frame<=? "
+                                      "ORDER BY frame DESC LIMIT 1", oid, sf)
+                    if row and not row["outside"] and ignore_mod.contains(zone, json.loads(row["payload"])):
+                        continue
             cid = (assign.get(skey) or {}).get(okey)
             if cid is None:
                 unset.append((skey, oid, okey))

@@ -239,6 +239,37 @@ def test_the_walk_returns_a_small_batch_without_counting_every_problem():
         assert [p["frame"] for p in out["problems"]] == [0, 10, 20, 30], out
 
 
+def test_walk_uses_current_zone_at_each_track_boundary():
+    with tempfile.TemporaryDirectory() as tmp:
+        host = _host(tmp)
+        I = _identity(host)
+        I.forget_intervals()
+        cid, _ = _capture(host, {"a": [(10, 0), (40, 1)], "b": [(20, 0), (50, 1)]})
+        host.append_op(cid, "ignore_zones.set", {"stream": "cam1", "frame": 0,
+                       "payload": {"box": [0, 0, 2, 2], "rle": "0,4"}}, "tester")
+        host.append_op(cid, "ignore_zones.set", {"stream": "cam1", "frame": 20,
+                       "payload": {"box": [0, 0, 1, 1], "rle": "0,1"}}, "tester")
+        result = I.scan(host, cid, limit=4)
+        assert result["problems"] and result["problems"][0]["frame"] == 20, result
+        assert result["problems"][0]["kind"] == "unset", result
+
+
+def test_walk_without_zones_does_not_fetch_each_mask():
+    with tempfile.TemporaryDirectory() as tmp:
+        host = _host(tmp)
+        I = _identity(host)
+        I.forget_intervals()
+        cid, _ = _capture(host, {"a": [(0, 0), (40, 1)], "b": [(10, 0), (50, 1)]})
+        queries = []
+        original_one = host.db.one
+        def counted(sql, *args):
+            queries.append(sql)
+            return original_one(sql, *args)
+        host.db.one = counted
+        assert I.scan(host, cid, limit=4)["problems"]
+        assert not any("SELECT payload, outside FROM shapes" in q for q in queries), queries
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items())
            if n.startswith("test_") and callable(f)]
