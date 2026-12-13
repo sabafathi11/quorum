@@ -141,6 +141,60 @@ export default {
       watch(job, async result => { ctx.toast('Action scan complete', result.message); ctx.emit('proposals'); await load(); });
       redraw();
     });
+    const addAction = run(async () => {
+      const cid = cap()?.id;
+      if (!S.settings) await load();
+      if (!cid || cap()?.id !== cid || !S.settings) throw new Error('Action settings are not available. Try again.');
+      const h = ctx.h;
+      const name = h('input', { type: 'text', placeholder: 'e.g. making coffee', maxLength: 100, style: { width: '100%' } });
+      const prompt = h('textarea', { rows: 3, maxLength: 500, placeholder: 'Optional: A person is making coffee at a coffee machine.', style: { width: '100%' } });
+      const error = h('p', { class: 'hint', role: 'alert' });
+      let saving = false;
+      await ctx.ui.modal({ title: 'Add an action', ok: 'Add action', content: [
+        h('p', { class: 'hint' }, 'Add an action for this capture. The model ranks it alongside the other actions; review its suggestions.'),
+        h('label', { class: 'field' }, 'Action name', name),
+        h('p', { class: 'hint' }, 'Use English letters, numbers, spaces, hyphens or underscores. For example: making coffee.'),
+        h('label', { class: 'field' }, 'Model description (optional)', prompt),
+        h('p', { class: 'hint' }, 'Describe what a person is doing in English. If left blank, a description is created from the action name.'), error],
+        onOk: async () => {
+          if (saving) return false;
+          if (cap()?.id !== cid) { error.textContent = 'The capture changed. Close this dialog and try again.'; return false; }
+          const label = name.value.trim().toLowerCase().replace(/[\s-]+/g, '_');
+          if (!label || !/^[a-z0-9_]+$/.test(label) || !/[a-z0-9]/.test(label) || label.length > 80) {
+            error.textContent = 'Enter an action name of up to 80 letters or numbers, using only spaces, hyphens or underscores.'; return false;
+          }
+          const current = S.settings;
+          if (!current) { error.textContent = 'Action settings are not available. Try again.'; return false; }
+          if (Object.hasOwn(current.prompts, label)) { error.textContent = 'That action already exists.'; return false; }
+          if (Object.keys(current.prompts).length >= 32) { error.textContent = 'This capture already has the maximum of 32 actions.'; return false; }
+          const phrase = prompt.value.trim() || `A person is ${label.replaceAll('_', ' ')}.`;
+          if (phrase.length > 500) { error.textContent = 'The model description must be at most 500 characters.'; return false; }
+          saving = true; error.textContent = '';
+          try {
+            const updated = await ctx.call(`/${cid}/settings`, { method: 'PUT', quiet: true,
+              body: { url: current.url, prompts: { ...current.prompts, [label]: [phrase] }, version: current.version } });
+            if (cap()?.id === cid) {
+              if (!S.settings || S.settings.version <= updated.version) S.settings = updated;
+              // Supersede any state request started before the write, then read
+              // the latest settings so a concurrent editor cannot be lost.
+              await load();
+              if (cap()?.id === cid) {
+                if (Object.hasOwn(S.settings?.prompts || {}, label)) S.label = label;
+                S.saveMessage = ''; clearPrediction();
+                redraw();
+                ctx.toast('Action added', `${label.replaceAll('_', ' ')} is ready to recognize or label.`);
+              }
+            }
+            return true;
+          } catch (e) {
+            if (e.status === 409 && cap()?.id === cid) {
+              await load();
+              error.textContent = 'Action settings changed elsewhere. Review your entry and click Add action again.';
+            } else error.textContent = e.message || String(e);
+            return false;
+          } finally { saving = false; }
+        } });
+    });
     const configure = run(async () => {
       if (!S.settings) await load();
       const h = ctx.h;
@@ -244,7 +298,7 @@ export default {
       const active = o ? current.filter(a => !a.stale_reason && a.start_frame <= map(o.stream, frame) && map(o.stream, frame) < a.end_frame) : [];
       return h('div', {},
         ctx.ui.panel('InternVideo2', [h('div', { class: 'hint' }, S.status?.ok ? 'Connected · InternVideo2 Stage 2 1B' : S.status?.why || 'Configure and check the model service.'),
-          h('div', { class: 'row' }, button('Connection & prompts', configure), button('Check', check))]),
+          h('div', { class: 'row wrap' }, button('Add action…', addAction), button('Connection & prompts', configure), button('Check', check))]),
         ctx.ui.panel(S.edit ? 'Edit action interval' : 'Annotate action interval', [
           h('div', { class: 'hint' }, o ? `${o.stream} · track ${o.key}` : 'Select one track in the video (Alt-click).'),
           o ? h('p', {}, active.length ? `Current action: ${active.map(a => a.label.replaceAll('_', ' ')).join(', ')}` : 'No saved action at the current frame.') : null,

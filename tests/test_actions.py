@@ -27,6 +27,7 @@ from quorum.sdk import Cancelled, JobContext, Writer
 class Stub(BaseHTTPRequestHandler):
     seen = []
     other = False
+    winner = "using_phone"
 
     def log_message(self, *args):
         pass
@@ -46,7 +47,7 @@ class Stub(BaseHTTPRequestHandler):
                 assert im.size == (224, 224)
         Stub.seen.append(body)
         scores = {k: .1 for k in body["prompts"]}
-        scores["other" if Stub.other else "using_phone"] = .55
+        scores["other" if Stub.other else Stub.winner] = .55
         self.reply({"model": "InternVideo2-Stage2-1B-224p-f4", "scores": scores})
 
 
@@ -75,7 +76,7 @@ def fixture():
             {"frame": 39, "outside": 0, "payload": {"box": [20, 10, 20, 30], "rle": "0,600"}},
         ]}])
         server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
-        Stub.seen = []; Stub.other = False
+        Stub.seen = []; Stub.other = False; Stub.winner = "using_phone"
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
         host.plugins["actions"].settings["url"] = f"http://127.0.0.1:{server.server_port}"
         with TestClient(app) as client:
@@ -198,6 +199,43 @@ def test_settings_versions_and_model_contract_validation():
                 assert False, "malformed model scores accepted"
             except ValueError:
                 pass
+
+
+def test_custom_action_is_recognized_saved_and_exported():
+    with fixture() as (host, mod, cid, client):
+        path = f"/api/p/actions/{cid}"
+        initial = client.get(path + "/state").json()["settings"]
+        prompts = {**initial["prompts"], "making_coffee": ["A person is making coffee."]}
+        response = client.put(path + "/settings", json={**initial, "prompts": prompts})
+        assert response.status_code == 200, response.text
+        assert client.get(path + "/state").json()["settings"]["prompts"] == prompts
+        assert client.put(path + "/settings", json={**initial, "prompts": prompts}).status_code == 409
+        Stub.winner = "making_coffee"
+        result = mod.recognize(ctx(host, cid), payload(0, 40))
+        assert result["label"] == "making_coffee"
+        assert Stub.seen[-1]["prompts"]["making_coffee"] == ["A person is making coffee."]
+        saved = client.post(path + "/annotations", json={**payload(0, 40), "label": result["label"], "evidence": result["evidence"]})
+        assert saved.status_code == 200, saved.text
+        assert mod.state_for(host, cid)[0]["stale_reason"] is None
+        out = Path(mod.export_dataset(ctx(host, cid))["dir"])
+        manifest = json.loads((out / "manifest.json").read_text())
+        assert "making_coffee" in manifest["labels"]
+        assert manifest["annotations"][0]["label"] == "making_coffee"
+
+
+def test_custom_action_vocabulary_limits_are_enforced():
+    with fixture() as (host, mod, cid, client):
+        path = f"/api/p/actions/{cid}"
+        initial = client.get(path + "/state").json()["settings"]
+        for invalid in [
+            {**initial["prompts"], "making coffee": ["Making coffee"]},
+            {**initial["prompts"], "making_coffee": [""]},
+            {**initial["prompts"], "making_coffee": ["x" * 501]},
+            {**initial["prompts"], **{f"action_{i}": ["A person acts."] for i in range(28)}},
+        ]:
+            response = client.put(path + "/settings", json={**initial, "prompts": invalid})
+            assert response.status_code == 400, response.text
+        assert client.get(path + "/state").json()["settings"] == initial
 
 
 def test_jobs_api_and_downloadable_export():

@@ -5,6 +5,23 @@ tracks. Initial labels are `using_phone`, `cleaning_table`, `mopping`,
 `cleaning_floor`, and `other`. Prompts are editable per capture. A worker can
 have several action intervals, including overlapping manually reviewed labels.
 
+## Adding actions
+
+In **Actions**, choose **Add action…** and enter a name such as `making coffee`
+or `making a burger`. Optionally describe the action in English; otherwise
+Quorum creates a description from the name. The action is saved for the current
+capture, selected in the annotation form, and included in subsequent interval
+recognition and track scans. It is also available for manual labels and dataset
+exports. Spaces and hyphens in the name become underscores in the saved label.
+A capture can have up to 32 labels, including `other`. Use the same vocabulary
+across captures intended for one dataset.
+
+The model ranks descriptions without training on examples of your new action;
+a higher similarity does not guarantee that the action occurred. Review the
+suggestion and refine its descriptions under **Connection & prompts** if needed.
+Changes to action settings made by another user are detected; retry adding the
+action after the settings refresh.
+
 ## Annotating
 
 1. Create/import person tracks, for example with SAM. Open **Actions**.

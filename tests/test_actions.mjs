@@ -16,6 +16,7 @@ const events = new Map(), commands = [], calls = [], jobs = [], completions = []
 const annotations = [];
 const scores = { using_phone: .55, cleaning_table: .2, mopping: .1, cleaning_floor: .08, other: .07 };
 const prompts = Object.fromEntries(Object.keys(scores).map(k => [k, [k]]));
+let serverSettings = { url: 'http://model:32951', prompts: structuredClone(prompts), version: 0 }, settingsConflict = false;
 let inspector, saveError = false, videoPlaying = false, releaseSave = null, entriesCalls = 0;
 const app = {
   primaryData: () => ({ mapFrame: (s, f) => Math.floor(f / 2), unmapFrame: (s, f) => f * 2 }),
@@ -37,7 +38,13 @@ const ctx = {
   registerInspector: (id, fn) => { assert.equal(id, 'actions'); inspector = fn; },
   call: async (path, opts = {}) => {
     calls.push({ path, ...opts });
-    if (path.endsWith('/state')) return { annotations: [...annotations], settings: { url: 'http://model:32951', prompts, version: 0 } };
+    if (path.endsWith('/state')) return { annotations: [...annotations], settings: structuredClone(serverSettings) };
+    if (opts.method === 'PUT' && path.endsWith('/settings')) {
+      if (settingsConflict) { settingsConflict = false; serverSettings.version++; serverSettings.prompts.external_action = ['Someone is moving.']; throw Object.assign(new Error('stale settings'), { status: 409 }); }
+      assert.equal(opts.body.version, serverSettings.version);
+      serverSettings = { ...structuredClone(opts.body), version: serverSettings.version + 1 };
+      return structuredClone(serverSettings);
+    }
     if (path.endsWith('/status')) return { ok: true };
     if (opts.method === 'POST' && path.endsWith('/annotations')) {
       if (saveError) throw new Error('interval must stay inside track');
@@ -134,6 +141,58 @@ await completions.shift()({ state: 'done', result: { download_path: 'actions.zip
 assert.ok(document.querySelector('a[href="/download/actions.zip"]'));
 await click('Check');
 assert.ok(document.body.textContent.includes('Connected · InternVideo2'));
+await click('Add action…');
+const nameInput = document.querySelector('.modal input');
+const descriptionInput = document.querySelector('.modal textarea');
+await click('Add action');
+assert.match(document.querySelector('.modal [role="alert"]').textContent, /Enter an action name/);
+nameInput.value = '!!!';
+await click('Add action');
+assert.match(document.querySelector('.modal [role="alert"]').textContent, /Enter an action name/);
+nameInput.value = 'Using Phone';
+await click('Add action');
+assert.match(document.querySelector('.modal [role="alert"]').textContent, /already exists/);
+nameInput.value = 'a'.repeat(81);
+await click('Add action');
+assert.match(document.querySelector('.modal [role="alert"]').textContent, /up to 80/);
+nameInput.value = 'making coffee';
+descriptionInput.value = 'x'.repeat(501);
+await click('Add action');
+assert.match(document.querySelector('.modal [role="alert"]').textContent, /500 characters/);
+descriptionInput.value = '';
+nameInput.value = '  Making  Coffee  ';
+settingsConflict = true;
+await click('Add action');
+assert.match(document.querySelector('.modal [role="alert"]').textContent, /changed elsewhere/);
+await click('Add action');
+assert.equal(document.querySelector('.modal'), null);
+assert.deepEqual(serverSettings.prompts.making_coffee, ['A person is making coffee.']);
+assert.ok(serverSettings.prompts.external_action, 'retry lost another user’s action');
+assert.ok([...document.querySelectorAll('option')].some(o => o.value === 'making_coffee' && o.selected));
+await click('Add action…');
+document.querySelector('.modal input').value = 'Making-a-burger';
+document.querySelector('.modal textarea').value = 'A cook assembles a burger at the counter.';
+await click('Add action');
+assert.deepEqual(serverSettings.prompts.making_a_burger, ['A cook assembles a burger at the counter.']);
+events.get('tool')({ id: 'actions' });
+await flush();
+assert.ok([...document.querySelectorAll('option')].some(o => o.value === 'making_a_burger'), 'action did not survive reload');
+await click('Add action…');
+document.querySelector('.modal input').value = 'cancelled action';
+await click('Cancel');
+assert.ok(!serverSettings.prompts.cancelled_action);
+while (Object.keys(serverSettings.prompts).length < 32) {
+  const n = Object.keys(serverSettings.prompts).length;
+  serverSettings.prompts[`extra_${n}`] = ['A person acts.'];
+}
+serverSettings.version++;
+events.get('tool')({ id: 'actions' });
+await flush();
+await click('Add action…');
+document.querySelector('.modal input').value = 'one more action';
+await click('Add action');
+assert.match(document.querySelector('.modal [role="alert"]').textContent, /maximum of 32/);
+await click('Cancel');
 store.set({ selection: new Set() });
 assert.equal([...document.querySelectorAll('button')].find(b => b.textContent === 'Recognize interval').disabled, true);
 console.log('Actions UI passed: source-frame mapping, inference preview, explicit save, edit/delete, interval playback and selection guard.');
