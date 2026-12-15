@@ -8,14 +8,18 @@ import os
 import sys
 import threading
 import traceback
+import time
+import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import schema
 
-LOCK = threading.Lock()
-STATE = {"ready": False, "model": schema.MODEL, "error": "model is loading", "frames_per_clip": 4}
+LOCK = threading.RLock()
+STATE = {"ready": True, "model": schema.MODEL, "error": "", "frames_per_clip": 4, "loaded": False}
+LAST_USED = time.monotonic()
+IDLE_SECONDS = float(os.environ.get("INTERNVIDEO_IDLE_SECONDS", "600"))
 ENGINE = None
 
 
@@ -123,8 +127,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path != "/predict":
             return self.reply(404, {"error": "use POST /predict"})
-        if not STATE["ready"]:
-            return self.reply(503, STATE)
         try:
             self.connection.settimeout(30)
             size = int(self.headers.get("Content-Length", "0"))
@@ -133,7 +135,19 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict):
                 raise ValueError("request must be a JSON object")
-            result = ENGINE.predict(body)
+            global ENGINE, LAST_USED
+            with LOCK:
+                try:
+                    if ENGINE is None:
+                        try:
+                            ENGINE = Engine()
+                        except Exception as e:
+                            STATE.update(ready=False, error=f"model initialization failed: {e}")
+                            raise
+                        STATE.update(ready=True, loaded=True, error="")
+                    result = ENGINE.predict(body)
+                finally:
+                    LAST_USED = time.monotonic()
             self.reply(200, result)
         except (ValueError, TypeError, OSError) as e:
             self.reply(400, {"error": str(e)})
@@ -142,19 +156,25 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {"error": f"inference failed: {e}"})
 
 
-def initialize():
+def idle_reaper():
     global ENGINE
-    try:
-        ENGINE = Engine()
-        STATE.update(ready=True, error="")
-        print("InternVideo2 ready", flush=True)
-    except Exception as e:
-        STATE.update(ready=False, error=f"model initialization failed: {e}")
-        traceback.print_exc()
+    while True:
+        time.sleep(min(max(IDLE_SECONDS / 4, 1), 30))
+        with LOCK:
+            if (IDLE_SECONDS > 0 and ENGINE is not None
+                    and time.monotonic() - LAST_USED >= IDLE_SECONDS):
+                import torch
+                ENGINE.cache.clear()
+                ENGINE.model.to("cpu")
+                ENGINE = None
+                gc.collect()
+                torch.cuda.empty_cache()
+                STATE["loaded"] = False
+                print("InternVideo2 idle model unloaded", flush=True)
 
 
 if __name__ == "__main__":
-    threading.Thread(target=initialize, daemon=True).start()
+    threading.Thread(target=idle_reaper, daemon=True).start()
     server = ThreadingHTTPServer((os.environ.get("INTERNVIDEO_LISTEN", "127.0.0.1"),
                                   int(os.environ.get("INTERNVIDEO_PORT", "32951"))), Handler)
     server.daemon_threads = True

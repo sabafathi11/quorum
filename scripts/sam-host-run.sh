@@ -22,4 +22,4 @@ export SAM_LISTEN="${SAM_LISTEN:-127.0.0.1}"
 export SAM_PORT="${SAM_PORT:-32950}"
 export PYTHONUNBUFFERED=1
 
-exec "$SAM_PYTHON" "$ROOT/plugins/sam/service/server.py"
+exec "$SAM_PYTHON" "$ROOT/scripts/model-service-proxy.py" sam

@@ -116,10 +116,12 @@ curl --noproxy '*' http://100.95.156.1:32951/health
 
 The enabled user unit is copied from `scripts/quorum-internvideo.service`.
 Change its listen address and checkout path when deploying on a different host.
-The model loads once; a lock serializes GPU inference, including text encoding.
-Health requests remain responsive during loading/inference. An initialization
-failure appears in `/health` and the connection panel; correct it and restart.
-SAM remains a separate service and uses its existing endpoint.
+The HTTP gateway starts the model worker on the first prediction and stops it
+after 10 minutes idle, releasing the worker's CUDA context as well as its model.
+Health checks do not start a worker; `loaded` reports whether the model is
+resident. The first request after an unload takes longer. SAM uses the same
+worker policy and keeps background job status in the gateway after unloading;
+configure its idle period with `SAM_IDLE_SECONDS`.
 
 Launcher environment:
 
@@ -132,6 +134,7 @@ Launcher environment:
 | `INTERNVIDEO_TOKENIZER` | `$INTERNVIDEO_MODEL_DIR/weights/bert-tokenizer` |
 | `INTERNVIDEO_CONFIG` | `$INTERNVIDEO_SOURCE/demo/internvideo2_stage2_config.py` |
 | `INTERNVIDEO_DEVICE` | `cuda:0` |
+| `INTERNVIDEO_IDLE_SECONDS` | `600` (set to `0` to disable unloading) |
 | `INTERNVIDEO_LISTEN`, `INTERNVIDEO_PORT` | `127.0.0.1`, `32951` |
 
 For a new model host, use the official

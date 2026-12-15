@@ -114,8 +114,14 @@ import contextlib
 
 @contextlib.contextmanager
 def gpu():
-    with GPU, torch.autocast(device_type="cuda", dtype=torch.bfloat16), torch.no_grad():
-        yield
+    global LAST_USED
+    with GPU:
+        try:
+            load_model()
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16), torch.no_grad():
+                yield
+        finally:
+            LAST_USED = time.monotonic()
 
 
 # ------------------------------------------------------------------ the model
@@ -131,21 +137,11 @@ def vram_mib():
         return {}
 
 
-print("building the predictor…", flush=True)
-_t0 = time.time()
-from sam3.model_builder import build_sam3_multiplex_video_predictor
-
-PREDICTOR = build_sam3_multiplex_video_predictor(
-    checkpoint_path=CKPT, use_fa3=False, max_num_objects=MAX_OBJECTS)
-
-# The interactor needs the tracker assembly that lives *inside* the predictor —
-# reached rather than rebuilt, which is the whole point of this file.
-TRACKER_MODEL = PREDICTOR.model.tracker.model
-for need in ("interactive_sam_prompt_encoder", "interactive_sam_mask_decoder"):
-    if not any(n.endswith(need) for n, _ in TRACKER_MODEL.named_modules()):
-        raise SystemExit(
-            f"the predictor's tracker model has no {need}: this build of sam3 does not "
-            f"carry the interactive head, so one model cannot serve both roles")
+PREDICTOR = None
+TRACKER_MODEL = None
+HANDLER = None
+LAST_USED = time.monotonic()
+IDLE_SECONDS = float(os.environ.get("SAM_IDLE_SECONDS", "600"))
 
 
 def _resolve(root, path):
@@ -186,7 +182,6 @@ def attach_backbone():
         "backbone, tracker.backbone, detector.model.backbone, demo_model.backbone")
 
 
-print(f"[service] {attach_backbone()}", flush=True)
 
 
 # ------------------------------------------------- the SAM3 head's flat keys
@@ -266,8 +261,6 @@ def nest_sam3_out():
     return f"wrapped the tracker's {type(real).__name__} to name its SAM3 neck"
 
 
-print(f"[service] {nest_sam3_out()}", flush=True)
-print(f"predictor ready in {time.time() - _t0:.0f}s  {vram_mib()}", flush=True)
 
 
 # ------------------------------------------------------- the nuclio handlers
@@ -358,7 +351,48 @@ def build_handler():
     return h
 
 
-HANDLER = build_handler()
+def load_model():
+    """Called with GPU held so loading and unloading cannot race inference."""
+    global PREDICTOR, TRACKER_MODEL, HANDLER
+    if PREDICTOR is not None:
+        return
+    from sam3.model_builder import build_sam3_multiplex_video_predictor
+    try:
+        predictor = build_sam3_multiplex_video_predictor(
+            checkpoint_path=CKPT, use_fa3=False, max_num_objects=MAX_OBJECTS)
+        PREDICTOR = predictor
+        TRACKER_MODEL = predictor.model.tracker.model
+        for need in ("interactive_sam_prompt_encoder", "interactive_sam_mask_decoder"):
+            if not any(n.endswith(need) for n, _ in TRACKER_MODEL.named_modules()):
+                raise RuntimeError(f"predictor tracker has no {need}")
+        print(f"[service] {attach_backbone()}", flush=True)
+        print(f"[service] {nest_sam3_out()}", flush=True)
+        HANDLER = build_handler()
+        print("[service] predictor ready", flush=True)
+    except BaseException:
+        PREDICTOR = TRACKER_MODEL = HANDLER = None
+        raise
+
+
+def unload_model():
+    global PREDICTOR, TRACKER_MODEL, HANDLER, _annotator_ready
+    import gc
+    HANDLER = TRACKER_MODEL = PREDICTOR = None
+    _annotator_ready = False
+    sys.modules.pop("annotator_main", None)
+    gc.collect()
+    torch.cuda.empty_cache()
+    print("[service] idle predictor unloaded", flush=True)
+
+
+def idle_reaper():
+    while True:
+        time.sleep(min(max(IDLE_SECONDS / 4, 1), 30))
+        with GPU:
+            if (IDLE_SECONDS > 0 and PREDICTOR is not None
+                    and time.monotonic() - LAST_USED >= IDLE_SECONDS):
+                unload_model()
+
 
 
 # ----------------------------------------------------------------- auto jobs
@@ -461,7 +495,16 @@ CURRENT: dict = {}
 
 
 def run_job(job: Job):
-    mod = _load_annotator()
+    try:
+        _run_job(job)
+    except BaseException as e:
+        job.state = "failed"
+        job.error = f"{type(e).__name__}: {e}"
+        job.finished = time.time()
+        job.write(traceback.format_exc())
+
+
+def _run_job(job: Job):
     argv = ["main.py", "--video", job.params["video"], "--output", job.params["output"]]
     for p in job.params.get("prompts", []):
         argv += ["--text_prompt", p]
@@ -474,6 +517,7 @@ def run_job(job: Job):
     job.state = "waiting" if GPU.locked() else "running"
     old_argv, old_out, old_err = sys.argv, sys.stdout, sys.stderr
     with gpu():
+        mod = _load_annotator()
         job.state = "running"
         CURRENT["job"] = job
         sys.argv, sys.stdout, sys.stderr = argv, job, job
@@ -526,7 +570,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/health", "/"):
             job = CURRENT.get("job")
             return self._send({"ok": True, "vram": vram_mib(),
-                               "busy": GPU.locked(), "job": job.id if job else None,
+                               "busy": GPU.locked(), "loaded": PREDICTOR is not None, "job": job.id if job else None,
                                "max_objects": MAX_OBJECTS})
         if path.startswith("/auto/"):
             jid = path[len("/auto/"):].strip("/")
@@ -600,6 +644,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    threading.Thread(target=idle_reaper, daemon=True).start()
     srv = ThreadingHTTPServer((BIND, PORT), Handler)
     print(f"sam-service on {BIND}:{PORT}  one predictor, {vram_mib()}", flush=True)
     srv.serve_forever()

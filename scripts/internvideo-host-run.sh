@@ -19,4 +19,4 @@ export INTERNVIDEO2_SKIP_BERT_PRETRAIN=1
 export INTERNVIDEO_LISTEN="${INTERNVIDEO_LISTEN:-127.0.0.1}"
 export INTERNVIDEO_PORT="${INTERNVIDEO_PORT:-32951}"
 export PYTHONUNBUFFERED=1
-exec "$INTERNVIDEO_PYTHON" "$ROOT/plugins/actions/service/server.py"
+exec "$INTERNVIDEO_PYTHON" "$ROOT/scripts/model-service-proxy.py" internvideo
