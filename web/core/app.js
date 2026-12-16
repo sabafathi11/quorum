@@ -345,7 +345,6 @@ class App {
     this.store.touch('capture');
     for (const [, d] of this.data) d.streams = cap.streams;
     this.viewport?.comp?.restream();
-    this.viewport?.comp?.update(true);
     this.viewport?.invalidate();
     this.timeline?.computeSpans();
     this.timeline?.paint();

@@ -35,7 +35,7 @@ const MAX_STILLS = 2;
 const STILL_AT = 1.6;                 // × the underlying picture before a still helps
 const STILL_MS = 700;                 // floor between refreshes of one cell
 const SYNC_TOLERANCE = 0.08;          // seconds of drift before a slaved video is nudged
-const SYNC_HARD = 0.6;                // …and before it is seeked instead
+const SYNC_HARD = 0.12;               // larger drift is too slow to fix by changing rate
 
 export class Composition {
   constructor(app, root) {
@@ -68,6 +68,7 @@ export class Composition {
         style: { position: 'absolute', left: '0', top: '0',
                  width: `${layout.mosaic.w}px`, height: `${layout.mosaic.h}px` },
       });
+      this.trackBuffering(this.mosaic);
       this.mosaic.addEventListener('error', () => {
         this.mosaicBroken = true;
         toast('Mosaic unavailable',
@@ -102,7 +103,7 @@ export class Composition {
     }
     if (changed) {
       this.seek(this.app.store.get('frame'));
-      this.update(true);
+      this.update();
     }
     return changed;
   }
@@ -175,18 +176,34 @@ export class Composition {
     });
   }
 
+  trackBuffering(video) {
+    // readyState can remain HAVE_CURRENT_DATA while a decoder is waiting for
+    // the next frame. A different playing camera can keep the clock moving.
+    video.addEventListener('waiting', () => { video._quorumWaiting = true; });
+    for (const event of ['playing', 'canplay']) {
+      video.addEventListener(event, () => { video._quorumWaiting = false; });
+    }
+  }
+
   // Whoever is actually decoding drives the frame — deriving it from a
   // wall clock instead would drift away from the pictures on screen the first
   // time the machine is busy.
   masterVideo() {
-    if (this.mosaic && !this.mosaicBroken) return { video: this.mosaic, cell: null };
-    let best = null;
-    for (const c of this.cells.values()) {
-      if (!c.video || c.video.readyState < 2) continue;
-      const area = c.spec.w * c.spec.h;
-      if (!best || area > best.area) best = { video: c.video, cell: c, area };
+    let best = null, fallback = null;
+    if (this.mosaic && !this.mosaicBroken && this.mosaic.readyState >= 2 && !this.mosaic.ended) {
+      const mosaic = { video: this.mosaic, cell: null };
+      if (!this.playing || (!this.mosaic.paused && !this.mosaic._quorumWaiting)) return mosaic;
+      fallback = mosaic;
     }
-    return best;
+    for (const c of this.cells.values()) {
+      if (!c.video || c.video.readyState < 2 || c.video.ended) continue;
+      const area = c.spec.w * c.spec.h;
+      const candidate = { video: c.video, cell: c, area };
+      if (!fallback || (fallback.cell && area > fallback.area)) fallback = candidate;
+      if ((!this.playing || (!c.video.paused && !c.video._quorumWaiting)) &&
+          (!best || area > best.area)) best = candidate;
+    }
+    return best || fallback;
   }
 
   currentFrame() {
@@ -273,7 +290,8 @@ class Cell {
     this.pending = null;                 // the element loading a better rendition
     this.still = null;
     this.current = null;                 // {kind, id}
-    this.stillAt = 0;
+    this.stillAt = -Infinity;
+    this.stillTimer = null;
   }
 
   // Two corrections, and they are different things. `time_offset` is the
@@ -342,12 +360,15 @@ class Cell {
       // showing the moving picture — the legacy mosaic — and a still is only
       // worth its cost once this cell is magnified well past what that holds.
       const behind = this.comp.mosaic && !this.comp.mosaicBroken;
+      // A still cannot follow a playing clock. Leaving it visible while a
+      // different camera drives playback makes current masks slide over an
+      // old picture. Hide the cell until playback stops or video is prepared.
+      if (this.comp.playing) return null;
       const dpr = window.devicePixelRatio || 1;
       const magnified = onScreen > this.spec.w * STILL_AT * dpr;
       // While playing, a still is the wrong tool: it cannot keep up, it strobes
       // as each one swaps in, and it takes the server away from serving masks.
       // The moving picture underneath is the better answer, even blurrier.
-      if (this.comp.playing && behind) return null;
       if (!magnified && behind) return null;
       return { kind: 'still', id: 'still', w: Math.round(onScreen) };
     }
@@ -374,6 +395,10 @@ class Cell {
     if (!force && this.current && this.current.kind === want.kind && this.current.id === want.id) {
       if (this.pending && this.pending.dataset.rid !== want.id) this.clearPending();
       if (want.kind === 'still') this.refreshStill();
+      if (want.kind === 'video' && (this.current.t_offset || 0) !== (want.t_offset || 0)) {
+        this.current.t_offset = want.t_offset || 0;
+        this.seek(this.comp.app.store.get('frame'));
+      }
       return;
     }
     if (want.kind === 'still') { this.clearPending(); this.clearVideo(); this.current = want; this.refreshStill(); return; }
@@ -396,17 +421,29 @@ class Cell {
       style: { position: 'absolute', inset: '0', width: '100%', height: '100%',
                objectFit: 'fill', opacity: '0' },
     });
+    comp.trackBuffering(v);
     v.addEventListener('error', () => {
       if (this.pending !== v) return;
       this.clearPending();
+      // A failed replacement must not abandon the video already playing.
+      if (this.video) return;
       // A rendition the server promised but cannot serve: drop to a still
       // rather than leaving a hole, and say nothing — the Capture workspace
       // is where a missing file gets explained.
+      if (comp.playing) { this.current = { kind: 'none', id: '' }; return; }
       this.current = { kind: 'still', id: 'still', w: this.spec.w };
       this.refreshStill();
     }, { once: true });
     const ready = () => {
       if (this.pending !== v) return;
+      // Loading and seeking may take long enough for the playhead to move.
+      // Re-seek before swapping so a stale replacement cannot appear frozen.
+      const at = this.timeFor(comp.app.store.get('frame'), want);
+      if (v.seeking) return;
+      if (Math.abs(v.currentTime - at) > 0.25 / comp.fps) {
+        comp.setTime(v, at);
+        return;
+      }
       this.pending = null;
       this.clearVideo();
       this.clearStill();
@@ -417,7 +454,7 @@ class Cell {
       if (comp.playing) comp.startVideo(v);
       comp.app.viewport?.invalidate();
     };
-    v.addEventListener('seeked', ready, { once: true });
+    v.addEventListener('seeked', ready);
     v.addEventListener('loadeddata', () => {
       if (this.pending !== v) return;
       const at = this.timeFor(comp.app.store.get('frame'), want);
@@ -445,10 +482,28 @@ class Cell {
     const url = `/api/captures/${comp.capture.id}/frame/${this.stream.key}` +
       `?frame=${frame}&w=${bucket}${comp.api.token ? `&token=${encodeURIComponent(comp.api.token)}` : ''}`;
     if (this.stillUrl === url) return;
-    const now = performance.now();
-    if (now - this.stillAt < STILL_MS) return;
-    this.stillAt = now;
+    // Invalidate in-flight responses immediately, even if the next request is
+    // throttled. Never leave a previous frame visible under current masks.
     this.stillUrl = url;
+    if (this.still) {
+      this.still.style.transition = 'none';
+      this.still.style.opacity = '0';
+    }
+    const now = performance.now();
+    const wait = STILL_MS - (now - this.stillAt);
+    if (wait > 0) {
+      clearTimeout(this.stillTimer);
+      this.stillTimer = setTimeout(() => {
+        this.stillTimer = null;
+        if (this.current?.kind !== 'still' || this.stillUrl !== url) return;
+        this.stillUrl = null;
+        this.refreshStill();
+      }, wait);
+      return;
+    }
+    clearTimeout(this.stillTimer);
+    this.stillTimer = null;
+    this.stillAt = now;
     const img = h('img', { src: url, draggable: 'false', style: {
       position: 'absolute', inset: '0', width: '100%', height: '100%',
       objectFit: 'fill', opacity: '0', transition: 'opacity .12s' } });
@@ -457,6 +512,7 @@ class Cell {
       this.clearStill();
       img.style.opacity = '1';
       this.still = img;
+      this.stillUrl = url;
     });
     img.addEventListener('error', () => img.remove());
     this.el.append(img);
@@ -477,7 +533,11 @@ class Cell {
 
   clearVideo() { this.video?.pause(); this.video?.remove(); this.video = null; }
   clearPending() { this.pending?.pause(); this.pending?.remove(); this.pending = null; }
-  clearStill() { this.still?.remove(); this.still = null; this.stillUrl = null; }
+  clearStill() {
+    clearTimeout(this.stillTimer);
+    this.stillTimer = null;
+    this.still?.remove(); this.still = null; this.stillUrl = null;
+  }
   clear() { this.clearVideo(); this.clearStill(); this.clearPending();
             this.current = { kind: 'none', id: '' }; }
   destroy() { this.clear(); this.el.remove(); }
