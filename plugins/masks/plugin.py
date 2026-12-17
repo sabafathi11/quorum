@@ -330,7 +330,28 @@ def touched(proj: Projection, stream: str) -> set:
     return {k for k in out if k}
 
 
+STRUCTURAL_OPS = {
+    "split", "join", "unjoin", "unsplit", "keyframe", "keyframes", "create", "purge", "unpurge",
+}
+
+
+def _project_op(host, op):
+    if op["kind"].split(".", 1)[1] in STRUCTURAL_OPS:
+        return _materialise(host, op["capture_id"], stream=op["payload"].get("stream"))
+    return None
+
+
+PLUGIN.op_projection = _project_op
+
+
 def materialise(host, capture_id: int, ctx=None) -> dict:
+    with host.db.tx():
+        result = _materialise(host, capture_id, ctx)
+    host.publish(capture_id, {"t": "masks", "capture_id": capture_id, "tracks": result["tracks"]})
+    return result
+
+
+def _materialise(host, capture_id: int, ctx=None, *, stream: str | None = None) -> dict:
     """Rebuild the derived layer from the imported one plus the projection.
 
     Always a full rebuild for the streams that have edits: it is cheap because
@@ -339,12 +360,13 @@ def materialise(host, capture_id: int, ctx=None) -> dict:
     """
     db = host.db
     src = source_layer(db, capture_id)
-    proj = fold(host.ops_since(capture_id, 0))
+    proj = fold(host.replay_ops(capture_id, "masks"))
     # A capture with nothing imported is not an error any more: `create` draws
     # a track from scratch (the SAM interactor does exactly that), and the
     # derived layer is then the only mask layer there is. Everything else here
     # reads the imported one, so every read of `src` below is guarded.
-    if src is None and not any(proj.created.values()):
+    derived = derived_layer(db, capture_id)
+    if src is None and not any(proj.created.values()) and derived is None:
         return {"tracks": 0, "message": "no imported mask layer to edit"}
     plugin = host.plugins["masks"]
     w = Writer(host, plugin)
@@ -356,6 +378,11 @@ def materialise(host, capture_id: int, ctx=None) -> dict:
                db.all("SELECT * FROM streams WHERE capture_id=?", capture_id)}
     total = 0
     shadow: dict[str, list] = {}
+    if stream in streams and derived is not None:
+        doc, _ = host.ctx("masks").doc_get(capture_id, "shadow", default={})
+        if doc and doc.get("layer") == lay:
+            shadow = doc["streams"]
+            streams = {stream: streams[stream]}
     for skey, st in streams.items():
         purged = proj.purged.get(skey, set())
         universe: dict[str, dict] = {}
@@ -437,11 +464,8 @@ def materialise(host, capture_id: int, ctx=None) -> dict:
                          f"{skey}: {len(items)} edited track(s)")
 
     host.ctx("masks").doc_put(capture_id, "shadow", {"streams": shadow, "layer": lay})
-    # the identity walk caches visibility intervals off the shape table
-    ident = host.plugins.get("identity")
-    if ident is not None:
-        sys.modules[ident.module_name].forget_intervals(capture_id)
-    host.publish(capture_id, {"t": "masks", "capture_id": capture_id, "tracks": total})
+    if stream is not None:
+        total = db.scalar("SELECT COUNT(*) FROM objects WHERE layer_id=?", lay)
     return {"layer_id": lay, "tracks": total, "shadow": shadow,
             "message": f"{total} edited track(s)"}
 
@@ -473,7 +497,7 @@ def effective_objects(host, capture_id: int, include_deleted: bool = False) -> l
 
     Returns rows of {object_id, layer_id, stream, key, label}.
     """
-    proj = fold(host.ops_since(capture_id, 0))
+    proj = fold(host.replay_ops(capture_id, "masks"))
     doc, _ = host.ctx("masks").doc_get(capture_id, "shadow", default={"streams": {}})
     shadow = {s: set(v) for s, v in (doc or {}).get("streams", {}).items()}
     src = source_layer(host.db, capture_id)
@@ -504,7 +528,7 @@ def get_effective(capture_id: int, request: Request, include_deleted: bool = Fal
 
 # ---------------------------------------------------------------------- http
 def state_for(host, capture_id: int) -> dict:
-    proj = fold(host.ops_since(capture_id, 0))
+    proj = fold(host.replay_ops(capture_id, "masks"))
     src = source_layer(host.db, capture_id)
     der = derived_layer(host.db, capture_id)
     shadow, _ = host.ctx("masks").doc_get(capture_id, "shadow", default={"streams": {}})
@@ -608,7 +632,7 @@ def newkey(capture_id: int, request: Request, stream: str,
     used = {str(r["key"]) for r in host.db.all(
         "SELECT o.key FROM objects o JOIN streams s ON s.id=o.stream_id "
         "JOIN layers l ON l.id=o.layer_id WHERE l.capture_id=? AND s.key=?", capture_id, stream)}
-    used.update(fold(host.ops_since(capture_id, 0)).created.get(stream, {}))
+    used.update(fold(host.replay_ops(capture_id, "masks")).created.get(stream, {}))
     n = 1
     while f"paint-{n}" in used:
         n += 1
@@ -626,7 +650,7 @@ def post_edit(capture_id: int, request: Request, body: dict = Body(...),
     what = str(body.get("kind", ""))
     kind = what if what.startswith("masks.") else f"masks.{what}"
     payload = body.get("payload") or {}
-    proj = fold(host.ops_since(capture_id, 0))
+    proj = fold(host.replay_ops(capture_id, "masks"))
     stream = str(payload.get("stream", ""))
     keys = [str(k) for k in (payload.get("keys") or
                              ([payload["key"]] if payload.get("key") is not None else []))]
@@ -660,12 +684,9 @@ def post_edit(capture_id: int, request: Request, body: dict = Body(...),
 
     client_ref = str(body.get("client_ref") or "")
     op = host.append_op(capture_id, kind, payload, user["name"], body.get("layer_id"),
-                        {"client_ref": client_ref} if client_ref else None)
-    result = {}
-    if verb in ("split", "join", "unjoin", "unsplit", "keyframe", "keyframes", "create",
-                "purge", "unpurge"):
-        result = materialise(host, capture_id)
-    return {"op": op, "state": state_for(host, capture_id), "materialised": result}
+                        {"client_ref": client_ref} if client_ref else None, project=True)
+    return {"op": op, "state": state_for(host, capture_id),
+            "materialised": op.get("materialised", {})}
 
 
 @PLUGIN.route.post("/{capture_id}/materialise")
@@ -702,33 +723,37 @@ def import_edits(ctx):
     doc = json.loads(Path(path).read_text())
     name = Path(path).name
     n = 0
-    ctx.progress(0.05, "deletions")
+    edits = []
+
+    def add(kind, payload):
+        edits.append((f"masks.{kind}", {**payload, "imported_from": name}))
+
     for stream, keys in (doc.get("deleted") or {}).items():
         if keys:
-            ctx.emit_op(cid, "delete", {"stream": stream, "keys": [str(k) for k in keys],
-                                        "imported_from": name})
+            add("delete", {"stream": stream, "keys": [str(k) for k in keys]})
             n += len(keys)
     for stream, keys in (doc.get("purged") or {}).items():
         if keys:
-            ctx.emit_op(cid, "purge", {"stream": stream, "keys": [str(k) for k in keys],
-                                       "imported_from": name})
+            add("purge", {"stream": stream, "keys": [str(k) for k in keys]})
             n += len(keys)
-    ctx.progress(0.15, "cuts")
     for stream, per_key in (doc.get("splits") or {}).items():
         for key, frames in per_key.items():
             for f in frames:
-                ctx.emit_op(cid, "split", {"stream": stream, "key": str(key), "frame": int(f),
-                                           "imported_from": name})
+                add("split", {"stream": stream, "key": str(key), "frame": int(f)})
                 n += 1
-    ctx.progress(0.25, "joins")
     for stream, groups in (doc.get("joins") or {}).items():
         for g in groups:
             if len(g) > 1:
-                ctx.emit_op(cid, "join", {"stream": stream, "keys": [str(k) for k in g],
-                                          "imported_from": name})
-                n += 1
+                add("join", {"stream": stream, "keys": [str(k) for k in g]})
+                n += len(g)
     ctx.progress(0.3, "rebuilding the edited tracks")
-    out = materialise(ctx.host, cid, ctx)
+    with ctx.host.db.tx():
+        ops = [ctx.host.append_op(cid, kind, payload, ctx.actor, broadcast=False)
+               for kind, payload in edits]
+        out = _materialise(ctx.host, cid, ctx)
+    for op in ops:
+        ctx.host.publish(cid, {"t": "op", "op": {**op, "materialised": True}})
+    ctx.host.publish(cid, {"t": "masks", "capture_id": cid, "tracks": out["tracks"]})
     return {"ops": n, **out,
             "message": f"{n} edit(s) from {name} → {out.get('tracks', 0)} derived track(s)"}
 

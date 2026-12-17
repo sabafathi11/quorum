@@ -251,8 +251,7 @@ def patch_stream(cid: int, stream_key: str, request: Request, body: dict = Body(
                      f"Guessing would put every mask on the wrong picture.")
         host.append_op(cid, "core.stream_offset",
                        {"stream": stream_key, "seconds": float(body["offset"])},
-                       user["name"])
-        host.apply_stream_offsets(cid)
+                       user["name"], project=True)
     host.publish(cid, {"t": "capture", "capture_id": cid})
     return {"stream": _streams(host, cid)}
 
@@ -611,7 +610,7 @@ def post_op(cid: int, request: Request, body: dict = Body(...),
     reason = host.validate_op(cid, kind, payload)
     if reason:
         raise HTTPException(409, reason)
-    op = host.append_op(cid, kind, payload, user["name"], body.get("layer_id"))
+    op = host.append_op(cid, kind, payload, user["name"], body.get("layer_id"), project=True)
     return {"op": op}
 
 

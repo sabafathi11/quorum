@@ -15,7 +15,14 @@ from __future__ import annotations
 
 import json
 import sys
-from collections import Counter
+from bisect import bisect_left, bisect_right
+from collections import Counter, OrderedDict, defaultdict
+from heapq import heappop, heappush, merge
+from itertools import chain, groupby
+from threading import Lock
+from weakref import WeakKeyDictionary
+
+import numpy as np
 from pathlib import Path
 
 from fastapi import Depends, Request
@@ -39,54 +46,57 @@ OUTSIDE = 200          # the sentinel the sync-id UI uses for 'person is outside
 
 
 # --------------------------------------------------------------------- fold
-def fold(ops: list[dict]) -> dict:
-    """Op log -> {stream: {object key: cid}}. Pure, so a client can run it too."""
+def fold(ops) -> dict:
+    """Replay the operation history into assignments."""
     a: dict[str, dict[str, int]] = {}
     used: set[int] = set()
-
-    def cur(stream, key):
-        return a.get(stream, {}).get(key)
-
     for op in ops:
-        kind = op["kind"]
-        p = op.get("payload") or {}
-        items = [(str(s), str(k)) for s, k in (p.get("items") or [])]
-        if kind == "identity.clear":
-            for s, k in items:
-                a.get(s, {}).pop(k, None)
-        elif kind == "identity.assign":
-            cid = int(p.get("cid"))
-            if cid != OUTSIDE:
-                used.add(cid)
-            for s, k in items:
-                a.setdefault(s, {})[k] = cid
-        elif kind == "identity.link":
-            now = [cur(s, k) for s, k in items]
-            have = sorted({c for c in now if c is not None and c != OUTSIDE})
-            if have:
-                cid = have[0]
-            elif now and all(c == OUTSIDE for c in now):
-                cid = OUTSIDE          # linking two tracks both flagged outside keeps them outside
-            else:
-                cid = max(used, default=0) + 1
-            if cid != OUTSIDE:
-                used.add(cid)
-            # linking two groups re-labels both, not just the clicked members
-            merge = set(have)
-            for s, m in a.items():
-                for k, c in list(m.items()):
-                    if c in merge:
-                        m[k] = cid
-            for s, k in items:
-                a.setdefault(s, {})[k] = cid
-        elif kind == "identity.outside":
-            for s, k in items:
-                a.setdefault(s, {})[k] = OUTSIDE
+        _apply_op(op, a, used)
     return {s: m for s, m in a.items() if m}
 
 
+def _apply_op(op, a, used):
+    def cur(stream, key):
+        return a.get(stream, {}).get(key)
+
+    kind = op["kind"]
+    p = op.get("payload") or {}
+    items = [(str(s), str(k)) for s, k in (p.get("items") or [])]
+    if kind == "identity.clear":
+        for s, k in items:
+            a.get(s, {}).pop(k, None)
+    elif kind == "identity.assign":
+        cid = int(p.get("cid"))
+        if cid != OUTSIDE:
+            used.add(cid)
+        for s, k in items:
+            a.setdefault(s, {})[k] = cid
+    elif kind == "identity.link":
+        now = [cur(s, k) for s, k in items]
+        have = sorted({c for c in now if c is not None and c != OUTSIDE})
+        if have:
+            cid = have[0]
+        elif now and all(c == OUTSIDE for c in now):
+            cid = OUTSIDE          # linking two tracks both flagged outside keeps them outside
+        else:
+            cid = max(used, default=0) + 1
+        if cid != OUTSIDE:
+            used.add(cid)
+        # linking two groups re-labels both, not just the clicked members
+        merge = set(have)
+        for s, m in a.items():
+            for k, c in list(m.items()):
+                if c in merge:
+                    m[k] = cid
+        for s, k in items:
+            a.setdefault(s, {})[k] = cid
+    elif kind == "identity.outside":
+        for s, k in items:
+            a.setdefault(s, {})[k] = OUTSIDE
+
+
 def state_for(host, capture_id: int) -> dict:
-    ops = [o for o in host.ops_since(capture_id, 0) if o["kind"].startswith("identity.")]
+    ops = list(host.replay_ops(capture_id, "identity"))
     assign = fold(ops)
     counts = Counter(c for m in assign.values() for c in m.values())
     cids = sorted(c for c in counts if c != OUTSIDE)
@@ -106,17 +116,6 @@ def get_state(capture_id: int, request: Request, user: dict = Depends(current_us
 # one person cannot be in two places in the same picture. OUTSIDE is exempt: it
 # is a flag, not an identity, so any number of tracks may carry it.
 #
-# This is server-side because it needs every shape's outside flag, and the
-# client holds only a two-second window. Intervals are cached per layer and
-# survive identity edits, which are the ones that actually happen often.
-_INTERVALS: dict[tuple, tuple] = {}
-
-
-def mask_layers(host, capture_id: int) -> list[int]:
-    return [r["id"] for r in host.db.all(
-        "SELECT id FROM layers WHERE capture_id=? AND type='mask.rle' ORDER BY id", capture_id)]
-
-
 def hidden_filter(host, capture_id: int):
     """Is this `(stream, key, layer)` still a track a human should be offered?
 
@@ -162,7 +161,7 @@ def hidden_filter(host, capture_id: int):
             doc, _ = host.ctx("masks").doc_get(capture_id, "shadow", default={"streams": {}})
             for s, v in (doc or {}).get("streams", {}).items():
                 shadow.setdefault(s, set()).update(str(k) for k in v)
-            proj = mod.fold(host.ops_since(capture_id, 0))
+            proj = mod.fold(host.replay_ops(capture_id, "masks"))
             for m in (proj.deleted, proj.purged):
                 for s, keys in m.items():
                     gone.setdefault(s, set()).update(str(k) for k in keys)
@@ -184,227 +183,295 @@ def hidden_filter(host, capture_id: int):
     return hidden
 
 
-def visibility(host, capture_id: int, layer_id: int, streams: set[str] | None = None) -> dict[str, list]:
-    """{stream key: [(start, end, object id, object key)]} in *stream* frames.
+# The cache is bounded per database. A capture's lock coalesces concurrent
+# requests for the same index while SQLite provides a consistent read snapshot.
+_PROBLEM_CACHES = WeakKeyDictionary()
+_CACHE_LOCK = Lock()
 
-    A track is visible from a keyframe with outside=0 until the next keyframe
-    with outside=1 (or its last frame). That is CVAT's interpolation rule and
-    the one every tool in this tree already assumes.
-    """
-    n = host.db.scalar(
-        "SELECT COUNT(*) FROM shapes sh JOIN objects o ON o.id=sh.object_id WHERE o.layer_id=?",
-        layer_id)
-    stream_key = tuple(sorted(streams)) if streams is not None else None
-    cache_key = (capture_id, layer_id, stream_key)
-    hit = _INTERVALS.get(cache_key)
-    if hit and hit[0] == n:
-        return hit[1]
-    out: dict[str, list] = {}
-    for st in host.db.all("SELECT id, key FROM streams WHERE capture_id=? ORDER BY idx", capture_id):
-        if streams is not None and st["key"] not in streams:
+
+class ProblemIndex:
+    def __init__(self):
+        self.lock = Lock()
+        self.source = {}
+        self.mapped = {}
+        self.results = OrderedDict()
+        self.assign = {}
+        self.used_ids = set()
+        self.last_identity = 0
+        self.identity_version = None
+        self.zone_version = None
+        self.zones = {}
+        self.mask_version = None
+        self.hidden = None
+        self.revision = None
+
+
+def _problem_index(host, capture_id):
+    with _CACHE_LOCK:
+        captures = _PROBLEM_CACHES.setdefault(host, OrderedDict())
+        index = captures.get(capture_id)
+        if index is None:
+            index = captures[capture_id] = ProblemIndex()
+        captures.move_to_end(capture_id)
+        if len(captures) > 4:
+            captures.popitem(last=False)
+        return index
+
+
+@PLUGIN.cleanup
+def _forget_capture(ctx, capture_id):
+    with _CACHE_LOCK:
+        for cache in (_PROBLEM_CACHES, _LIVE):
+            captures = cache.get(ctx.host)
+            if captures is not None:
+                captures.pop(capture_id, None)
+
+
+def _source_intervals(conn, stream_id, zones, ignore, n_frames, previous=None):
+    """Return eligible intervals and object metadata in source-frame order."""
+    zone_frames = sorted((int(frame), payload) for frame, payload in zones.items())
+    boundaries = [frame for frame, _ in zone_frames]
+    decoded_zones = {}
+    # Reuse containment before/after an edited zone range when the held zone
+    # and mask pair is unchanged. Keep only the pairs used by this build.
+    prior_tests = previous or {}
+    tests = {}
+    payload = "sh.payload" if boundaries else "NULL"
+    rows = conn.execute(
+        "SELECT o.id, o.layer_id, o.key, o.label, o.last_frame, sh.frame, sh.outside, "
+        f"{payload} AS payload FROM objects o JOIN layers l ON l.id=o.layer_id "
+        "JOIN shapes sh ON sh.object_id=o.id "
+        "WHERE o.stream_id=? AND l.type='mask.rle' ORDER BY o.id, sh.frame", (stream_id,))
+    intervals = []
+    objects = {}
+    for oid, group in groupby(rows, key=lambda row: row["id"]):
+        first = held = next(group)
+        objects[oid] = first["layer_id"], first["key"], first["label"]
+        # Keep one row of lookahead so a mask is held up to the next shape.
+        for following in chain(group, (None,)):
+            start = max(0, held["frame"])
+            end = min(n_frames, following["frame"] if following else first["last_frame"] + 1)
+            if not held["outside"] and start < end:
+                zi = bisect_right(boundaries, start) - 1
+                mask = None
+                while start < end:
+                    stop = min(end, boundaries[zi + 1]) if zi + 1 < len(boundaries) else end
+                    ignored = False
+                    if zi >= 0:
+                        zone_frame, zone = zone_frames[zi]
+                        key = (oid, held["frame"], zone_frame)
+                        cached = prior_tests.get(key)
+                        if cached is not None and cached[0] == zone:
+                            test = cached
+                        else:
+                            if mask is None:
+                                mask = json.loads(held["payload"])
+                            ignored = ignore.contains(zone, mask, decoded_zones=decoded_zones)
+                            test = (zone, ignored)
+                        tests[key] = test
+                        ignored = test[1]
+                    if not ignored:
+                        if intervals and intervals[-1][2] == oid and intervals[-1][1] == start:
+                            intervals[-1] = (intervals[-1][0], stop, oid)
+                        else:
+                            intervals.append((start, stop, oid))
+                    start = stop
+                    zi += 1
+            held = following
+    return intervals, objects, tests
+
+
+def _map_events(intervals, frame_map, n_frames):
+    if not intervals:
+        return []
+    if frame_map:
+        frames = np.frombuffer(frame_map, dtype="<i4")
+        endpoints = np.asarray([(a, b) for a, b, _ in intervals])
+        mapped = frames.searchsorted(endpoints)
+        if len(frames) < n_frames:
+            mapped[endpoints > frames[-1]] = n_frames
+    else:
+        mapped = [(a, b) for a, b, _ in intervals]
+    events = []
+    for (a, b), (_, _, oid) in zip(mapped, intervals):
+        a, b = int(a), min(int(b), n_frames)
+        if a < b:
+            events.extend(((a, True, oid), (b, False, oid)))
+    return sorted(events)
+
+
+def _problem_runs(events, objects, n_frames):
+    unset = set()
+    unset_heap = []
+    duplicates = set()
+    duplicate_heap = []
+    members = defaultdict(set)
+    previous = None
+    records = []
+    for frame, changes in groupby(events, key=lambda event: event[0]):
+        if frame >= n_frames:
+            break
+        for _, starting, oid in changes:
+            stream, key, cid = objects[oid]
+            if cid is None:
+                item = (stream, oid)
+                if not starting:
+                    unset.discard(item)
+                elif item not in unset:
+                    unset.add(item)
+                    heappush(unset_heap, item)
+            else:
+                group = (cid, stream)
+                active = members[group]
+                if not starting:
+                    active.discard(oid)
+                    if len(active) < 2:
+                        duplicates.discard(group)
+                else:
+                    active.add(oid)
+                    if len(active) == 2:
+                        duplicates.add(group)
+                        heappush(duplicate_heap, group)
+        while duplicate_heap and duplicate_heap[0] not in duplicates:
+            heappop(duplicate_heap)
+        while unset_heap and unset_heap[0] not in unset:
+            heappop(unset_heap)
+        if duplicate_heap:
+            cid, stream = duplicate_heap[0]
+            ids = tuple(sorted(members[cid, stream]))
+            signature = ("duplicate", cid, ids)
+            if signature != previous:
+                records.append({"frame": frame, "kind": "duplicate", "cid": cid, "stream": stream,
+                                "objects": list(ids), "why": f"id {cid} is on {len(ids)} masks in {stream}"})
+        elif unset_heap:
+            stream, oid = unset_heap[0]
+            signature = ("unset", oid)
+            if signature != previous:
+                key = objects[oid][1]
+                records.append({"frame": frame, "kind": "unset", "stream": stream,
+                                "objects": [oid], "why": f"{stream}: track {key} has no identity"})
+        else:
+            signature = None
+        previous = signature
+    return [p["frame"] for p in records], records
+
+
+def _revisions(conn, capture_id):
+    return {(row["domain"], row["stream_id"]): row["version"] for row in conn.execute(
+        "SELECT domain, stream_id, version FROM problem_revisions WHERE capture_id=?", (capture_id,))}
+
+
+def _build_problem_runs(host, conn, capture_id, index, versions, layer_id, want, include_hidden):
+    n_frames = host.db.scalar("SELECT n_frames FROM captures WHERE id=?", capture_id) or 0
+    zone_version = versions.get(("ignore_zones", 0), 0)
+    plugin = host.plugins.get("ignore_zones")
+    ignore = sys.modules[plugin.module_name] if plugin else None
+    if index.zone_version != zone_version:
+        index.zones = ignore.state_for(host, capture_id)["zones"] if ignore else {}
+        index.zone_version = zone_version
+    identity_version = (versions.get(("identity", 0), 0), versions.get(("identity_replay", 0), 0))
+    if identity_version != index.identity_version:
+        if index.identity_version is None or identity_version[1] != index.identity_version[1]:
+            index.last_identity = 0
+            index.assign = {}
+            index.used_ids = set()
+        for op in host.replay_ops(capture_id, "identity", index.last_identity):
+            _apply_op(op, index.assign, index.used_ids)
+            index.last_identity = op["id"]
+        index.identity_version = identity_version
+    mask_version = (versions.get(("masks", 0), 0), versions.get(("layers", 0), 0))
+    if mask_version != index.mask_version:
+        index.hidden = hidden_filter(host, capture_id)
+        index.mask_version = mask_version
+    events = []
+    objects = {}
+    spans = 0
+    streams = host.db.all(
+        "SELECT id,key,n_frames,frame_map,enabled FROM streams WHERE capture_id=?", capture_id)
+    stream_ids = {st["id"] for st in streams}
+    for cache in (index.source, index.mapped):
+        for sid in cache.keys() - stream_ids:
+            del cache[sid]
+    for st in streams:
+        if not (st["enabled"] or include_hidden):
             continue
-        spans = []
-        rows = host.db.all(
-            "SELECT o.id AS oid, o.key AS okey, o.last_frame, sh.frame, sh.outside "
-            "FROM shapes sh JOIN objects o ON o.id=sh.object_id "
-            "WHERE o.layer_id=? AND o.stream_id=? ORDER BY o.id, sh.frame",
-            layer_id, st["id"])
-        cur_oid = None
-        open_at = None
-        for r in rows:
-            if r["oid"] != cur_oid:
-                if open_at is not None:
-                    spans.append((open_at, last_end, cur_oid, cur_key))
-                cur_oid, cur_key, open_at = r["oid"], r["okey"], None
-            last_end = r["last_frame"]
-            if r["outside"]:
-                if open_at is not None:
-                    spans.append((open_at, r["frame"], cur_oid, cur_key))
-                    open_at = None
-            elif open_at is None:
-                open_at = r["frame"]
-        if open_at is not None:
-            spans.append((open_at, last_end, cur_oid, cur_key))
-        out[st["key"]] = spans
-    _INTERVALS[cache_key] = (n, out)
-    return out
-
-
-def forget_intervals(capture_id: int | None = None) -> None:
-    """Called when a plugin rewrites shapes (mask editing does)."""
-    for k in [k for k in _INTERVALS if capture_id is None or k[0] == capture_id]:
-        _INTERVALS.pop(k, None)
-
-
-def _filtered_out(host, capture_id: int, want: ObjectFilter) -> set:
-    """Object ids the user is not being shown, by the core's own vocabulary."""
-    where, args = want.sql("o", "l", "s")
-    rows = host.db.all(
-        "SELECT o.id FROM objects o JOIN layers l ON l.id=o.layer_id "
-        "JOIN streams s ON s.id=o.stream_id "
-        f"WHERE l.capture_id=? AND NOT ({where})", capture_id, *args)
-    return {r["id"] for r in rows}
-
-
-def _frame_maps(host, capture_id: int) -> dict[str, "np.ndarray | None"]:
-    import numpy as np
-    out = {}
-    for st in host.db.all("SELECT key, frame_map FROM streams WHERE capture_id=?", capture_id):
-        fm = st["frame_map"]
-        out[st["key"]] = np.frombuffer(fm, dtype="<i4") if fm else None
-    return out
+        sid, stream = st["id"], st["key"]
+        zones = index.zones.get(stream, {})
+        source_frames = st["n_frames"] or (
+            int(np.frombuffer(st["frame_map"], dtype="<i4")[-1]) + 1 if st["frame_map"] else n_frames)
+        geometry = (versions.get(("geometry", sid), 0), versions.get(("layers", 0), 0), source_frames)
+        cached = index.source.get(sid)
+        if cached is None or cached[0] != geometry or cached[1] != zones:
+            previous = cached[4] if cached and cached[0] == geometry else None
+            source, tracks, tests = _source_intervals(conn, sid, zones, ignore, source_frames, previous)
+            cached = index.source[sid] = (geometry, zones, source, tracks, tests)
+            index.mapped.pop(sid, None)
+        _, _, source, tracks, _ = cached
+        frame_map = st["frame_map"]
+        mapped = index.mapped.get(sid)
+        if mapped is None or mapped[:2] != (n_frames, frame_map):
+            mapped = index.mapped[sid] = (n_frames, frame_map, _map_events(source, frame_map, n_frames))
+        allowed = set()
+        for oid, (lid, key, label) in tracks.items():
+            if (layer_id and lid != layer_id) or index.hidden(stream, key, lid):
+                continue
+            if not want.allows(label=label, layer_id=lid, stream=stream, key=key):
+                continue
+            allowed.add(oid)
+            cid = index.assign.get(stream, {}).get(key)
+            if cid != OUTSIDE:
+                objects[oid] = (stream, key, cid)
+        spans += sum(1 for _, starting, oid in mapped[2] if starting and oid in allowed)
+        events.append((event for event in mapped[2] if event[2] in objects))
+    starts, records = _problem_runs(merge(*events), objects, n_frames)
+    return starts, records, spans
 
 
 def scan(host, capture_id: int, layer_id: int = 0, frame: int = 0,
          direction: int = 1, limit: int = 1, filter: str = "",
          include_hidden: bool = False) -> dict:
-    """The next capture frame at or after `frame` that needs a human.
-
-    Every mask layer is scanned, not one: after an edit, a track may be served
-    from the imported layer or from the derived one, and superseded keys are
-    dropped so a joined track does not report its own ingredients as unset.
-
-    `limit` is a small navigation batch.  This deliberately does *not* count
-    all problems: the annotator needs the next few places to visit, not a
-    number that makes every click scan the rest of a long capture.
-
-    `filter` is the client's object filter, verbatim. This endpoint *offers an
-    object to a human*, so it has to honour it: a class the user has hidden
-    must not be what the walk stops on. The client's display authority would
-    refuse the answer anyway (see docs/DESIGN §4, "four doors"), but that would
-    mean walking to a frame and then declining to point at anything, which
-    reads as a bug. Skipping here is what makes it feel right.
-
-    A plain function, taking a host rather than a request, because the whole of
-    Shift+Space is decided in here and it had no unit test — its only coverage
-    was a browser check needing the six-camera fixture, which cannot express
-    the case that was broken (a capture with no imported layer). A route is a
-    bad place to keep logic you need to test against a database you built three
-    lines ago. See tests/test_identity.py.
-    """
-    import numpy as np
-    assign = state_for(host, capture_id)["assignments"]
-    hidden = hidden_filter(host, capture_id)
+    """Find nearby problem starts with a binary search over a versioned index."""
     want = ObjectFilter.parse(filter)
-    excluded = set() if want.empty else _filtered_out(host, capture_id, want)
-    allowed_streams = {r["key"] for r in host.db.all(
-        "SELECT key FROM streams WHERE capture_id=? AND (? OR enabled=1)",
-        capture_id, 1 if include_hidden else 0)}
-    layers = [layer_id] if layer_id else mask_layers(host, capture_id)
-    spans: dict[str, list] = {}
-    for lid in layers:
-        if lid in want.layers_exclude:
-            continue
-        for skey, sp in visibility(host, capture_id, lid, allowed_streams).items():
-            spans.setdefault(skey, []).extend(
-                s for s in sp
-                if not hidden(skey, s[3], lid) and s[2] not in excluded)
-    fmaps = _frame_maps(host, capture_id)
-    ignore = host.plugins.get("ignore_zones")
-    ignore_mod = None
-    zones = {}
-    if ignore is not None:
-        try:
-            ignore_mod = sys.modules[ignore.module_name]
-        except Exception:
-            pass
-        if ignore_mod is not None:
-            zones = ignore_mod.state_for(host, capture_id)["zones"]
-    n_frames = host.db.scalar("SELECT n_frames FROM captures WHERE id=?", capture_id) or 0
-
-    # Every span, in capture frames. searchsorted inverts a nondecreasing map.
-    events: list[tuple[int, int, str, int, str]] = []     # (start, end, stream, oid, key)
-    for skey, sp in spans.items():
-        fm = fmaps.get(skey)
-        for (a, b, oid, okey) in sp:
-            if fm is not None and len(fm):
-                ca = int(np.searchsorted(fm, a, side="left"))
-                cb = int(np.searchsorted(fm, b, side="left"))
-            else:
-                ca, cb = int(a), int(b)
-            if cb <= ca:
-                cb = ca + 1
-            events.append((ca, min(cb, n_frames), skey, oid, str(okey)))
-    events.sort()
-
-    # One forward sweep with an incremental active set. Only frames where a
-    # span starts or ends can change the answer, so those are the only ones
-    # examined, and each span is added and removed exactly once.
-    starts: dict[int, list] = {}
-    ends: dict[int, list] = {}
-    for e in events:
-        starts.setdefault(e[0], []).append(e)
-        ends.setdefault(e[1], []).append(e)
-    marks = sorted(set(starts) | set(ends))
-
-    live: dict[int, tuple] = {}                 # object id -> event
-    found: list[dict] = []                      # the nearby navigation batch
-    take = max(1, min(int(limit), 16))          # never turn navigation into a full scan
-    prev_sig = None
-    for m in marks:
-        if m >= n_frames:
-            break
-        for e in ends.get(m, ()):
-            live.pop(e[3], None)
-        for e in starts.get(m, ()):
-            live[e[3]] = e
-        if m < 0:
-            continue
-        unset = []
-        by_cid: dict[tuple, list] = {}
-        # All tracks in one stream share a zone at this frame. Resolve it once,
-        # and do not query shape payloads at all when there is no active zone.
-        zone_at_mark = {}
-        for (_, _, skey, oid, okey) in live.values():
-            # Ignore zones are defined in a stream's source-frame coordinates;
-            # the walk is in capture frames, so map before asking the shared
-            # exact-pixel predicate. A zone never deletes an identity — it
-            # only says this occurrence is out of scope for review.
-            if ignore_mod and zones.get(skey):
-                if skey not in zone_at_mark:
-                    fm = fmaps.get(skey)
-                    sf = int(fm[min(m, len(fm) - 1)]) if fm is not None and len(fm) else m
-                    zone_at_mark[skey] = (sf, ignore_mod.zone_from_state(zones, skey, sf))
-                sf, zone = zone_at_mark[skey]
-                if zone:
-                    row = host.db.one("SELECT payload, outside FROM shapes WHERE object_id=? AND frame<=? "
-                                      "ORDER BY frame DESC LIMIT 1", oid, sf)
-                    if row and not row["outside"] and ignore_mod.contains(zone, json.loads(row["payload"])):
-                        continue
-            cid = (assign.get(skey) or {}).get(okey)
-            if cid is None:
-                unset.append((skey, oid, okey))
-            elif cid != OUTSIDE:
-                by_cid.setdefault((skey, cid), []).append((skey, oid, okey))
-        dup = [(k[1], v) for k, v in by_cid.items() if len(v) > 1]
-        if not unset and not dup:
-            prev_sig = None
-            continue
-        if dup:
-            cid, members = sorted(dup)[0]
-            p = {"frame": m, "kind": "duplicate", "cid": cid, "stream": members[0][0],
-                 "objects": sorted(o for (_, o, _) in members),
-                 "why": f"id {cid} is on {len(members)} masks in {members[0][0]}"}
-        else:
-            skey, oid, okey = sorted(unset)[0]
-            p = {"frame": m, "kind": "unset", "stream": skey, "objects": [oid],
-                 "why": f"{skey}: track {okey} has no identity"}
-        # collapse a run of marks that all complain about the same thing: the
-        # walk should land on the moment a problem *appears*, not on every
-        # frame where some other track happens to start.
-        sig = (p["kind"], p.get("cid"), tuple(p["objects"]))
-        if sig != prev_sig:
-            if (direction >= 0 and m >= frame) or (direction < 0 and m <= frame):
-                found.append(p)
-                # The normal Next path is a forward walk.  Once its small
-                # batch is full, later marks cannot change any answer in it.
-                if direction >= 0 and len(found) >= take:
-                    break
-        prev_sig = sig
-
-    if direction < 0:
-        found.reverse()
-    return {"problems": found[:take], "spans": len(events)}
+    scope = (layer_id, json.dumps(want.to_dict(), sort_keys=True), include_hidden)
+    index = _problem_index(host, capture_id)
+    conn = host.db.conn()
+    with index.lock:
+        while True:
+            versions = _revisions(conn, capture_id)
+            if index.revision != versions:
+                index.results.clear()
+                index.revision = versions
+            result = index.results.get(scope)
+            if result is not None:
+                index.results.move_to_end(scope)
+                break
+            own_snapshot = not conn.in_transaction
+            if own_snapshot:
+                conn.execute("BEGIN")
+            try:
+                versions = _revisions(conn, capture_id)
+                if index.revision != versions:
+                    index.results.clear()
+                    index.revision = versions
+                result = _build_problem_runs(host, conn, capture_id, index, versions, layer_id, want, include_hidden)
+            finally:
+                if own_snapshot:
+                    conn.rollback()
+            if versions == _revisions(conn, capture_id):
+                index.results[scope] = result
+                if len(index.results) > 8:
+                    index.results.popitem(last=False)
+                break
+    starts, records, spans = result
+    take = max(1, min(int(limit), 16))
+    if direction >= 0:
+        pos = bisect_left(starts, frame)
+        found = records[pos:pos + take]
+    else:
+        pos = bisect_right(starts, frame)
+        found = records[max(0, pos - take):pos][::-1]
+    return {"problems": found, "spans": spans,
+            "revision": json.dumps(sorted((domain, sid, version) for (domain, sid), version in versions.items()))}
 
 
 @PLUGIN.route.get("/{capture_id}/problems")
@@ -418,16 +485,7 @@ def problems(capture_id: int, request: Request, layer_id: int = 0, frame: int = 
 
 
 # ---------------------------------------------------------------- validator
-_LIVE: dict[int, tuple] = {}
-
-
-def _world_version(host, capture_id: int) -> tuple:
-    """Cheap stamp for "has anything that matters changed": the newest op and
-    how many objects exist. Both are indexed lookups."""
-    return (host.db.scalar("SELECT MAX(id) FROM ops WHERE capture_id=?", capture_id) or 0,
-            host.db.scalar(
-                "SELECT COUNT(*) FROM objects o JOIN layers l ON l.id=o.layer_id "
-                "WHERE l.capture_id=?", capture_id) or 0)
+_LIVE = WeakKeyDictionary()
 
 
 def live_keys(host, capture_id: int) -> dict[str, set]:
@@ -437,8 +495,13 @@ def live_keys(host, capture_id: int) -> dict[str, set]:
     thousand of them. Recomputing this for each turned listing the queue into a
     two-second request — and a queue nobody waits for is a queue nobody reads.
     """
-    ver = _world_version(host, capture_id)
-    hit = _LIVE.get(capture_id)
+    ver = {key: rev for key, rev in _revisions(host.db.conn(), capture_id).items()
+           if key[0] in ("geometry", "layers", "masks", "timeline")}
+    with _CACHE_LOCK:
+        captures = _LIVE.setdefault(host, OrderedDict())
+        hit = captures.get(capture_id)
+        if hit:
+            captures.move_to_end(capture_id)
     if hit and hit[0] == ver:
         return hit[1]
     hidden = hidden_filter(host, capture_id)
@@ -455,7 +518,10 @@ def live_keys(host, capture_id: int) -> dict[str, set]:
         if hidden(r["stream"], key, r["lid"]):
             continue
         out.setdefault(r["stream"], set()).add(key)
-    _LIVE[capture_id] = (ver, out)
+    with _CACHE_LOCK:
+        captures[capture_id] = (ver, out)
+        if len(captures) > 8:
+            captures.popitem(last=False)
     return out
 
 

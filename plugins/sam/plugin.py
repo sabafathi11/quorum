@@ -485,11 +485,10 @@ def track(ctx):
         return {"written": 0, "message": f"SAM lost {skey}/{key} immediately — nothing written"}
 
     ctx.progress(0.85, f"writing {len(items)} keyframes")
-    m = _masks_module(host)
     payload = {"stream": skey, "key": key, "label": label, "frames": items,
                "source": "sam.track", "seed_frame": start}
-    op = host.append_op(cid, "masks.keyframes", payload, ctx.actor)
-    out = m.materialise(host, cid, ctx)
+    op = host.append_op(cid, "masks.keyframes", payload, ctx.actor, project=True)
+    out = op["materialised"]
     end = items[-1]["frame"]
     return {"op": op["id"], "written": len(items), "lost": lost, "layer_id": out.get("layer_id"),
             "range": [start, end],

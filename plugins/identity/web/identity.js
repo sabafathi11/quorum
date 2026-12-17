@@ -33,13 +33,14 @@ export default {
     const maskLayer = () => (ctx.store.get('capture')?.layers || []).find((l) => l.type === 'mask.rle');
 
     let pendingWrites = 0;
+    const writes = new Set();
     let loadTimer = null;
     // A direction/filter-specific batch of nearby problem runs.  Navigation
     // never asks the server to count every problem in the capture.
     const problemCache = new Map();
     let problemEpoch = 0;
     let problemPrefetchTimer = null;
-    const problemId = (p) => `${p.frame}|${p.kind}|${p.cid ?? ''}|${(p.objects || []).join(',')}`;
+    let problemNotice = null;
     const hiddenQuery = () => S.includeHidden ? '&include_hidden=true' : '';
 
     const recount = () => {
@@ -54,34 +55,12 @@ export default {
       }
     };
 
-    const removeCachedProblems = (items) => {
-      const ids = new Set(items.map(([stream, key]) => app().findObject(stream, key)?.id)
-        .filter((id) => id != null));
-      if (!ids.size) return;
-      for (const batch of problemCache.values()) {
-        batch.problems = batch.problems.flatMap((p) => {
-          const objects = (p.objects || []).filter((id) => !ids.has(id));
-          if (p.kind === 'duplicate') {
-            if (objects.length < 2) return [];
-            return [{ ...p, objects,
-              why: `id ${p.cid} is on ${objects.length} masks in ${p.stream}` }];
-          }
-          return objects.length ? [{ ...p, objects }] : [];
-        });
-      }
-      app().renderInspector();
-    };
-
     // Identity folding is deliberately small and deterministic.  Keep the
     // visible assignment map responsive while the durable op is travelling to
     // the server; the next remote edit or an explicit reload reconciles it.
     const applyLocal = (kind, payload) => {
       const items = (payload?.items || []).map(([s, k]) => [String(s), String(k)]);
-      const outside = kind === 'identity.outside'
-        || (kind === 'identity.assign' && Number(payload?.cid) === OUTSIDE);
-      problemEpoch++;
-      if (outside) removeCachedProblems(items);
-      else problemCache.clear();
+      invalidateProblems();
       if (kind === 'identity.clear') {
         for (const [s, k] of items) delete (S.assignments[s] || {})[k];
       } else if (kind === 'identity.assign') {
@@ -113,9 +92,8 @@ export default {
       const cap = ctx.store.get('capture');
       if (!cap) return;
       const st = await ctx.call(`/${cap.id}/state`);
+      if (ctx.store.get('capture')?.id !== cap.id || pendingWrites) return;
       Object.assign(S, st, { loaded: true });
-      problemEpoch++;
-      problemCache.clear();
       app().renderInspector();
       ctx.invalidate();
     };
@@ -125,47 +103,70 @@ export default {
       loadTimer = setTimeout(() => { loadTimer = null; load(); }, delay);
     };
 
-    // After a confirmed edit, warm the normal forward walk while the annotator
-    // is deciding what to do next. The short debounce turns several edits into
-    // one bounded scan and never asks the server for a total.
+    const invalidateProblems = () => {
+      problemEpoch++;
+      problemCache.clear();
+      problemNotice?.remove();
+      problemNotice = null;
+    };
+
+    const scopeFor = (cap, direction) => {
+      const filter = ctx.display.query;
+      const query = hiddenQuery() + (filter ? `&${filter}` : '');
+      return { key: `${cap.id}|${direction}|${query}`, query };
+    };
+
+    const covers = (batch, from, direction) => batch
+      && direction * from >= direction * batch.start
+      && (batch.end == null ? from === batch.start : direction * from <= direction * batch.end);
+
+    function fetchProblems(cap, direction, from, batch = null) {
+      const { key, query } = scopeFor(cap, direction);
+      const epoch = problemEpoch;
+      const previous = batch;
+      batch ??= { start: from, end: null, problems: [], revision: null, pending: null };
+      problemCache.set(key, batch);
+      const limit = 4 - batch.problems.length;
+      batch.pending = ctx.call(
+        `/${cap.id}/problems?frame=${from}&direction=${direction}&limit=${limit}${query}`,
+        { quiet: true },
+      ).then((r) => {
+        if (epoch !== problemEpoch || problemCache.get(key) !== batch) return;
+        if (previous && batch.revision !== r.revision) {
+          // An unseen server edit could have changed the earlier part too.
+          batch = { start: from, end: null, problems: [], revision: null, pending: null };
+          problemCache.set(key, batch);
+        }
+        batch.revision = r.revision;
+        batch.problems.push(...r.problems);
+        batch.end = r.problems.length === limit ? r.problems.at(-1).frame
+          : direction > 0 ? Infinity : -Infinity;
+      }).catch((error) => {
+        if (!previous && problemCache.get(key) === batch) problemCache.delete(key);
+        throw error;
+      }).finally(() => { batch.pending = null; });
+      return batch.pending;
+    }
+
     const scheduleProblemPrefetch = (delay = 200) => {
       clearTimeout(problemPrefetchTimer);
       const epoch = problemEpoch;
-      problemPrefetchTimer = setTimeout(async () => {
+      problemPrefetchTimer = setTimeout(() => {
         const cap = ctx.store.get('capture');
-        if (!cap || !maskLayer() || ctx.store.get('tool') !== 'identity' || epoch !== problemEpoch) return;
-        const f = ctx.display.query || '';
-        const cacheKey = `${cap.id}|${f}|next|${S.includeHidden ? 'all' : 'shown'}`;
+        if (!cap || !maskLayer() || writes.size || epoch !== problemEpoch) return;
         const from = ctx.store.get('frame') + 1;
-        let batch = problemCache.get(cacheKey);
-        if (batch?.pending) return;
-        if (batch) batch.problems = batch.problems.filter((p) => p.frame >= from);
-        if (batch?.problems.length >= 4) return;
-        if (!batch) {
-          batch = { problems: [], pending: null };
-          problemCache.set(cacheKey, batch);
+        const { key } = scopeFor(cap, 1);
+        const batch = problemCache.get(key);
+        if (!covers(batch, from, 1) && !batch?.pending) {
+          fetchProblems(cap, 1, from).catch(() => {});
         }
-        const edge = batch.problems.length ? batch.problems[batch.problems.length - 1].frame : from;
-        const start = batch.problems.length ? edge + 1 : edge;
-        const need = Math.max(1, 4 - batch.problems.length);
-        batch.pending = ctx.call(`/${cap.id}/problems?frame=${start}&direction=1&limit=${need}`
-          + hiddenQuery() + (f ? `&${f}` : ''))
-          .then((r) => {
-            if (epoch !== problemEpoch || problemCache.get(cacheKey) !== batch) return;
-            const seen = new Set(batch.problems.map(problemId));
-            for (const next of r.problems || []) {
-              if (!seen.has(problemId(next))) { batch.problems.push(next); seen.add(problemId(next)); }
-            }
-          })
-          .catch(() => {}) // a later Next click retries; a background failure is not an edit failure
-          .finally(() => { batch.pending = null; });
       }, delay);
     };
 
     const submit = (kind, payload) => {
       pendingWrites += 1;
       applyLocal(kind, payload);
-      return app().postOp(kind, payload, { source: 'local' })
+      const write = app().postOp(kind, payload, { source: 'local' })
         .then((op) => {
           S.localOps.add(op.id);
           setTimeout(() => S.localOps.delete(op.id), 30000);
@@ -187,37 +188,43 @@ export default {
           load();
           return null;
         })
-        .finally(() => { pendingWrites = Math.max(0, pendingWrites - 1); });
+        .finally(() => {
+          pendingWrites--;
+          writes.delete(write);
+        });
+      writes.add(write);
+      return write;
     };
-    ctx.on('capture', load);
+    const refreshProblems = () => {
+      invalidateProblems();
+      scheduleProblemPrefetch();
+    };
+    ctx.on('capture', () => { refreshProblems(); load(); });
+    ctx.on('problem-data', refreshProblems);
+    const trackProblemWrite = (write) => {
+      invalidateProblems();
+      writes.add(write);
+      const settled = () => {
+        writes.delete(write);
+        refreshProblems();
+      };
+      write.then(settled, settled);
+    };
+    ctx.on('problem-write', trackProblemWrite);
+    ctx.on('data', refreshProblems);
+    ctx.on('display', refreshProblems);
     ctx.onOp((op) => {
-      if (!op.kind?.startsWith('identity.') && !op.kind?.startsWith('masks.')) return;
-      if (op._source === 'local' && op.kind.startsWith('identity.')) return;
-      if (op._source === 'remote' && S.localOps.has(op.id)) {
-        S.localOps.delete(op.id);  // the WebSocket echo of our own confirmed op
+      const kind = op.kind || '';
+      if (!/^(identity|masks|ignore_zones|core)\./.test(kind)) return;
+      if (kind.startsWith('identity.') && op._source === 'local') return;
+      if (op._source === 'remote' && !op.undone && !op.undo && S.localOps.has(op.id)) {
+        S.localOps.delete(op.id);
         return;
       }
-      if (op.kind === 'masks.delete') {
-        // Deleting cannot create a new identity problem. Drop only the tracks
-        // it solved from the local queue; do not start an expensive rescan.
-        problemEpoch++;
-        removeCachedProblems(op.payload?.keys?.map((k) => [op.payload.stream, k]) || []);
-        return;
-      }
-      if (op.kind.startsWith('masks.')) {
-        // A cut, join or restore can change the problem set, but it does not
-        // change identity assignments. The next explicit Identity walk will
-        // refill the cache; do not compete with this structural edit's layer
-        // reload by scanning the entire capture in the background.
-        problemEpoch++;
-        problemCache.clear();
-        return;
-      }
-      problemEpoch++;
-      problemCache.clear();
-      scheduleLoad();
+      refreshProblems();
+      if (kind.startsWith('identity.')) scheduleLoad();
     });
-    if (ctx.store.get('capture')) load();
+    if (ctx.store.get('capture')) { load(); scheduleProblemPrefetch(); }
 
     // ------------------------------------------------------------- colour
     // A colour *mode*, not a side effect of this tab being open. Before, these
@@ -428,10 +435,12 @@ export default {
       }
       const cap = ctx.store.get('capture');
       try {
-        const r = await ctx.call(`/${cap.id}/op`, {
+        const write = ctx.api.plugin('masks', `/${cap.id}/op`, {
           method: 'POST', body: { kind: 'split', payload: { stream: o.stream, key: o.key, frame } },
           quiet: true,
         });
+        trackProblemWrite(write);
+        const r = await write;
         // Let the masks plugin refresh its derived layer and let every other
         // workspace observe the same confirmed op, without a second rebuild
         // when the server echoes it through the socket.
@@ -455,9 +464,7 @@ export default {
     const setIncludeHidden = (v) => {
       S.includeHidden = v;
       localStorage.setItem('quorum.identity.includeHidden', v ? '1' : '0');
-      problemEpoch++;
-      problemCache.clear();
-      scheduleProblemPrefetch();
+      refreshProblems();
       app().renderInspector();
       ctx.toast('Problem cameras', v ? 'including hidden cameras' : 'hidden cameras ignored');
     };
@@ -467,91 +474,71 @@ export default {
     // with no identity, or one identity on two masks in one camera — select the
     // offender and ring it. `N` is kept as an alias.
     let walking = false;
-    let problemNotice = null;
-    const walk = async (direction = 1, retried = false) => {
+    const walk = async (direction = 1) => {
       const A = app();
       const cap = ctx.store.get('capture');
-      const layer = maskLayer();
-      if (!cap || !layer) return ctx.toast('No mask layer', 'Import one first.', 'warn');
+      if (!cap || !maskLayer()) return ctx.toast('No mask layer', 'Import one first.', 'warn');
       if (walking) return;
       walking = true;
       A.renderInspector();
       A.pause();
-      const from = ctx.store.get('frame') + (direction >= 0 ? 1 : -1);
+      const origin = ctx.store.get('frame');
+      const from = origin + direction;
+      const samePosition = () => ctx.store.get('capture')?.id === cap.id
+        && ctx.store.get('frame') === origin;
       try {
-        // The server is told what the user is hiding, so it steps over a
-        // hidden class rather than offering it and being refused. The refusal
-        // still exists — `reveal` below is door 4 — but a walk that lands on a
-        // frame and then declines to point at anything reads as a bug.
-        const f = ctx.display.query || '';
-        const cacheKey = `${cap.id}|${f}|${direction >= 0 ? 'next' : 'prev'}|${S.includeHidden ? 'all' : 'shown'}`;
-        let batch = problemCache.get(cacheKey);
-        let p = batch?.problems.find((x) => direction >= 0 ? x.frame >= from : x.frame <= from);
-        if (!p && batch?.pending) {
-          // A background refill may already be carrying the next runs. Prefer
-          // it to starting an overlapping scan when the user walks quickly.
-          await batch.pending;
-          p = batch.problems.find((x) => direction >= 0 ? x.frame >= from : x.frame <= from);
-        }
-        if (!p) {
-          // Fetch only a few nearest runs.  The server stops the forward scan
-          // as soon as this batch is full; later clicks consume it locally.
-          const r = await ctx.call(
-            `/${cap.id}/problems?frame=${Math.max(0, from)}&direction=${direction}&limit=4` +
-            hiddenQuery() + (f ? `&${f}` : ''));
-          batch = { problems: r.problems || [], pending: null };
-          problemCache.set(cacheKey, batch);
-          p = batch.problems[0] || null;
-        }
-        if (!p) {
-          ctx.toast('Nothing left', direction >= 0
-            ? 'No unset track and no repeated identity after this frame.'
-            : 'Nothing before this frame either.');
-          return;
-        }
-        const shown = await ctx.reveal(p.objects, {
-          frame: p.frame,
-          pulse: { ms: 2000, rings: 3, color: p.kind === 'duplicate' ? '#E27C99' : '#F5C542' },
-        });
-        if (!shown.shown.length) {
-          problemEpoch++;
-          problemCache.clear();
-          if (!retried) {
-            // An edit can replace object ids while a nearby batch is already
-            // cached. Re-query once instead of leaving the annotator at an
-            // empty frame; a second failure is a genuine display filter issue.
-            ctx.toast('Refreshing problem', 'The cached track changed; checking the server once.', 'warn');
-            setTimeout(() => walk(direction, true), 0);
-          } else {
-            ctx.toast('Problem is hidden', 'The server found it, but your current display filters hide it.', 'warn');
+        while (writes.size) await Promise.allSettled([...writes]);
+        if (!samePosition()) return;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const epoch = problemEpoch;
+          const { key } = scopeFor(cap, direction);
+          let batch = problemCache.get(key);
+          if (batch?.pending && (covers(batch, from, direction) || from === batch.end + direction)) {
+            await batch.pending;
+            batch = problemCache.get(key);
+          }
+          if (epoch !== problemEpoch || !samePosition()) return;
+          if (!covers(batch, from, direction)) {
+            await fetchProblems(cap, direction, from);
+            batch = problemCache.get(key);
+          }
+          if (epoch !== problemEpoch || !samePosition()) return;
+          const p = batch.problems.find((x) => direction * x.frame >= direction * from);
+          if (!p) {
+            ctx.toast('Nothing left', direction > 0
+              ? 'No unset track and no repeated identity after this frame.'
+              : 'No unset track and no repeated identity before this frame.');
+            return;
+          }
+          const shown = await ctx.reveal(p.objects, {
+            frame: p.frame,
+            pulse: { ms: 2000, rings: 3, color: p.kind === 'duplicate' ? '#E27C99' : '#F5C542' },
+          });
+          if (epoch !== problemEpoch) return;
+          if (shown.shown.length < p.objects.length) {
+            invalidateProblems();
+            if (attempt === 0 && ctx.store.get('capture')?.id === cap.id
+                && ctx.store.get('frame') === p.frame) {
+              A.setFrame(origin);
+              continue;
+            }
+            ctx.toast('Problem changed', 'Try again once the tracks finish loading.', 'warn');
+            return;
+          }
+          problemNotice?.remove();
+          problemNotice = ctx.toast(p.kind === 'duplicate' ? 'Impossible identity' : 'No identity yet',
+            p.why, p.kind === 'duplicate' ? 'warn' : '', { sticky: true });
+          // Keep the proven range through the new cursor and refill before
+          // the following click. Drop earlier results to bound batch size.
+          batch.start = p.frame + direction;
+          batch.problems = batch.problems.filter((x) => direction * x.frame > direction * p.frame);
+          if (Number.isFinite(batch.end) && !batch.pending) {
+            fetchProblems(cap, direction, batch.end + direction, batch).catch(() => {});
           }
           return;
         }
-        problemNotice?.remove();
-        problemNotice = ctx.toast(p.kind === 'duplicate' ? 'Impossible identity' : 'No identity yet', p.why,
-                                  p.kind === 'duplicate' ? 'warn' : '', { sticky: true });
-        // The problem just visited can never be the next destination. Keep
-        // only future runs, then refill below four in the background. This
-        // leaves the following clicks instant while one small request carries
-        // enough more runs to replenish the queue.
-        batch.problems = batch.problems.filter((x) => direction >= 0 ? x.frame > p.frame : x.frame < p.frame);
-        if (batch.problems.length < 4 && !batch.pending) {
-          const edge = batch.problems.length
-            ? batch.problems[batch.problems.length - 1].frame
-            : p.frame;
-          const start = Math.max(0, edge + (direction >= 0 ? 1 : -1));
-          batch.pending = ctx.call(
-            `/${cap.id}/problems?frame=${start}&direction=${direction}&limit=4` + hiddenQuery() + (f ? `&${f}` : ''))
-            .then((r) => {
-              const seen = new Set(batch.problems.map(problemId));
-              for (const next of r.problems || []) {
-                if (!seen.has(problemId(next))) { batch.problems.push(next); seen.add(problemId(next)); }
-              }
-            })
-            .catch(() => {}) // the current problem was shown; a later click retries the refill
-            .finally(() => { batch.pending = null; });
-        }
-        app().renderInspector();
+      } catch (e) {
+        ctx.toast('Could not find a problem', e.message, 'warn');
       } finally {
         walking = false;
         A.renderInspector();

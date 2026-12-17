@@ -33,6 +33,41 @@ def test_zone_keyframes_hold_per_camera_without_replacing_other_cameras():
     assert Z.zone_from_state(zones, "cam2", 99)["name"] == "other camera"
 
 
+def test_portable_export_keeps_source_geometry_and_orders_keyframes():
+    class DB:
+        @staticmethod
+        def one(_sql, _capture_id):
+            return {"id": 7, "key": "session", "name": "Session"}
+
+        @staticmethod
+        def all(_sql, _capture_id):
+            return [
+                {"key": "cam1", "width": 1920, "height": 1080},
+                {"key": "cam2", "width": 1920, "height": 1080},
+            ]
+
+    class Host:
+        db = DB()
+
+        @staticmethod
+        def replay_ops(_capture_id, _namespace):
+            return [
+                {"kind": "ignore_zones.set", "payload": {
+                    "stream": "cam1", "frame": 20,
+                    "payload": {"box": [2, 3, 1, 1], "rle": "0,1"}}},
+                {"kind": "ignore_zones.set", "payload": {
+                    "stream": "cam1", "frame": 0,
+                    "payload": {"box": [0, 0, 1, 1], "rle": "0,1"}}},
+            ]
+
+    doc = Z.export_document(Host(), 7)
+    assert doc["format"] == "quorum.ignore-zones/v1"
+    assert doc["coordinate_space"] == "source_pixels"
+    assert doc["streams"]["cam1"]["width"] == 1920
+    assert [z["frame"] for z in doc["streams"]["cam1"]["keyframes"]] == [0, 20]
+    assert doc["streams"]["cam2"]["keyframes"] == []
+
+
 if __name__ == "__main__":
     test_only_a_fully_contained_mask_is_ignored()
     print("ignore-zone containment passed")

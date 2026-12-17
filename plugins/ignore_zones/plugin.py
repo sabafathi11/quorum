@@ -52,7 +52,43 @@ def fold(ops):
 
 
 def state_for(host, capture_id):
-    return {"zones": fold(host.ops_since(capture_id, 0))}
+    return {"zones": fold(host.replay_ops(capture_id, "ignore_zones"))}
+
+
+def export_document(host, capture_id: int) -> dict:
+    """Portable, source-pixel representation for training and inference.
+
+    Keep the native CVAT RLE instead of rasterising it here: it is lossless,
+    compact for painted regions, and lets a consumer transform the zone into
+    whatever coordinate space its detector uses (raw or undistorted).
+    """
+    cap = host.db.one("SELECT id, key, name FROM captures WHERE id=?", capture_id)
+    if cap is None:
+        raise ValueError(f"no capture {capture_id}")
+    zones = state_for(host, capture_id)["zones"]
+    streams = {}
+    for st in host.db.all(
+            "SELECT key, width, height FROM streams WHERE capture_id=? ORDER BY idx",
+            capture_id):
+        keyframes = []
+        for raw_frame, payload in sorted(
+                (zones.get(st["key"], {}) or {}).items(), key=lambda item: int(item[0])):
+            keyframes.append({"frame": int(raw_frame), **payload})
+        streams[st["key"]] = {
+            "width": int(st["width"]),
+            "height": int(st["height"]),
+            "keyframes": keyframes,
+        }
+    return {
+        "format": "quorum.ignore-zones/v1",
+        "coordinate_space": "source_pixels",
+        "semantics": {
+            "timeline": "a keyframe holds until the next keyframe in that stream",
+            "ignored_detection": "all foreground pixels are inside the zone",
+        },
+        "capture": {"id": int(cap["id"]), "key": cap["key"], "name": cap["name"]},
+        "streams": streams,
+    }
 
 
 def zone_from_state(zones: dict, stream: str, frame: int):
@@ -114,7 +150,7 @@ def set_zone(capture_id: int, request: Request, body: dict = Body(...), user: di
     return {"op": op, **state_for(host, capture_id)}
 
 
-def contains(zone: dict | None, mask: dict | None) -> bool:
+def contains(zone: dict | None, mask: dict | None, *, decoded_zones=None) -> bool:
     """True only when every foreground mask pixel lies in the zone."""
     if not zone or not mask:
         return False
@@ -125,12 +161,17 @@ def contains(zone: dict | None, mask: dict | None) -> bool:
     src = CODEC.decode_rle(mask.get("rle", ""), mw, mh)
     if not src.any():
         return False
-    dst = CODEC.decode_rle(zone.get("rle", ""), zw, zh)
+    cache_key = id(zone)
+    dst = decoded_zones.get(cache_key) if decoded_zones is not None else None
+    if dst is None:
+        dst = CODEC.decode_rle(zone.get("rle", ""), zw, zh)
+        if decoded_zones is not None:
+            decoded_zones[cache_key] = dst
     return bool(np.all(dst[mt - zt:mt - zt + mh, ml - zl:ml - zl + mw][src]))
 
 
 def zone_at(host, capture_id: int, stream: str, frame: int):
-    return zone_from_state(fold(host.ops_since(capture_id, 0)), stream, frame)
+    return zone_from_state(fold(host.replay_ops(capture_id, "ignore_zones")), stream, frame)
 
 
 def ignored_object(host, capture_id: int, stream: str, object_id: int, frame: int) -> bool:
@@ -139,3 +180,19 @@ def ignored_object(host, capture_id: int, stream: str, object_id: int, frame: in
                       "ORDER BY frame DESC LIMIT 1", object_id, int(frame))
     return bool(row and not row["outside"] and contains(zone_at(host, capture_id, stream, frame),
                                                            json.loads(row["payload"])))
+
+
+@PLUGIN.exporter(
+    "zones", title="Export ignore zones",
+    params={"capture_id": {"type": "capture", "required": True}})
+def export_zones(ctx):
+    """Write one portable JSON file that can be committed with an ML project."""
+    cid = int(ctx.params["capture_id"])
+    doc = export_document(ctx.host, cid)
+    out = ctx.cfg.data_dir / "exports"
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"{doc['capture']['key']}_ignore_zones.json"
+    path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    count = sum(len(stream["keyframes"]) for stream in doc["streams"].values())
+    return {"path": str(path), "zones": count,
+            "message": f"{count} ignore-zone keyframe(s) → {path}"}

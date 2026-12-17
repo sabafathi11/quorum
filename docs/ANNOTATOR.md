@@ -253,6 +253,10 @@ Reload **http://127.0.0.1:8600**. The masks are now ordinary tracks.
   one `Ctrl+Z` takes all of it back. *This is the part that works over the
   tailnet, because it posts frames as bytes.*
 - **◈ Identity** — the only thing that spans cameras. `N` walks unassigned tracks.
+- **⊘ Ignore zones** — paint fixed camera regions where fully contained people
+  should not count. `B` paints, `E` erases and `Enter` saves. In **Data**, run
+  **Export ignore zones** to download a source-pixel JSON file for training and
+  inference pipelines.
 - **✓ Review** — the proposal queue. Accepting one appends that op, attributed
   to them.
 

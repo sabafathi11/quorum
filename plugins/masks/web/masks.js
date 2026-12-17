@@ -210,8 +210,10 @@ export default {
           body = { stream: p.stream, key, frame: p.frame,
                    payload: { ...(payload || empty), outside: payload ? 0 : 1 } };
         }
-        const r = await ctx.api.plugin('masks', `/${cap.id}/op`, {
+        const write = ctx.api.plugin('masks', `/${cap.id}/op`, {
           method: 'POST', body: { kind, payload: body, client_ref: ref }, quiet: true });
+        ctx.emit('problem-write', write);
+        const r = await write;
         S.localOps.add(r.op.id); Object.assign(S, r.state); ctx.display.changed();
         app().bus.emit('op', { ...r.op, _source: 'local' });
         discardPaint(true);
@@ -269,7 +271,7 @@ export default {
       // local delivery has already been materialised by `/masks/.../op`; keep
       // its id until the WebSocket echo arrives so that echo does not rebuild
       // the layer a second time.
-      if (op._source === 'remote' && (S.localOps.has(op.id) || S.localRefs.has(op.client_ref))) {
+      if (op._source === 'remote' && !op.undo && (S.localOps.has(op.id) || S.localRefs.has(op.client_ref))) {
         S.localOps.delete(op.id);
         S.localRefs.delete(op.client_ref);
         return;
@@ -278,7 +280,7 @@ export default {
       if (op._source === 'local') S.localOps.add(op.id);
       S.busy = true;
       try {
-        if (!mine && NEEDS_REBUILD.has(verb)) await ctx.call(`/${cap.id}/materialise`, { method: 'POST' });
+        if (!mine && !op.materialised && NEEDS_REBUILD.has(verb)) await ctx.call(`/${cap.id}/materialise`, { method: 'POST' });
         await load();
         if (NEEDS_REBUILD.has(verb)) await ctx.reloadLayers();
         else ctx.invalidate();
@@ -383,7 +385,7 @@ export default {
       return sel;
     };
 
-    const edit = async (kind, payload) => {
+    const saveEdit = async (kind, payload) => {
       const cap = ctx.store.get('capture');
       const keys = (payload.keys || (payload.key != null ? [payload.key] : [])).map(String);
       // Delete/restore affect only the display policy, not mask geometry. Paint
@@ -428,6 +430,12 @@ export default {
         if (kind === 'delete' || kind === 'restore') await load();
         return null;
       } finally { S.busy = false; }
+    };
+
+    const edit = (kind, payload) => {
+      const write = saveEdit(kind, payload);
+      ctx.emit('problem-write', write);
+      return write;
     };
 
     const del = async () => {

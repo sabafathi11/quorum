@@ -89,6 +89,7 @@ if ! $PY tests/same_install.py "$QUORUM_URL"; then
   exit 1
 fi
 [ -d tests/node_modules ] || (cd tests && npm i >/dev/null 2>&1)
+run "browser — identity navigation cache" node tests/test_identity_navigation.mjs
 run "browser — decoded first-frame visibility" node tests/test_media.mjs
 run "browser — action interval annotation workflow" node tests/test_actions.mjs
 run "browser — the real client in jsdom, plus whole-dataset invariants" node tests/smoke.mjs

@@ -248,14 +248,19 @@ class App {
       // Mark socket deliveries so a plugin can distinguish a confirmed local
       // edit from a genuinely remote one.  The server still sends the same op
       // to every client; this bit is only local browser metadata.
-      op: (m) => { this.bus.emit('op', { ...m.op, _source: 'remote' }); },
+      op: (m) => { this.bus.emit('op', { ...m.op, undo: m.undo, _source: 'remote' }); },
       presence: (m) => this.store.set({ presence: m.users }),
       job: (m) => this.onJob(m.job),
       // Somebody else changed a clock, uploaded a file, or built a rendition.
       capture: () => this.refreshCapture(),
       streams: () => this.refreshCapture(),
+      masks: () => {
+        this.bus.emit('problem-data');
+        this.reloadLayers().catch(() => {});
+      },
       assets: () => this.loadAssets(),
       down: (tries) => {
+        this.bus.emit('problem-data');
         this.store.set({ presence: [] });
         this._link = { state: 'reconnecting', tries };
         this.renderTop();
@@ -343,6 +348,7 @@ class App {
     }));
     this.store.set({ capture: cap });
     this.store.touch('capture');
+    this.bus.emit('problem-data');
     for (const [, d] of this.data) d.streams = cap.streams;
     this.viewport?.comp?.restream();
     this.viewport?.invalidate();
@@ -636,7 +642,9 @@ class App {
   async undo(kind = '') {
     const cap = this.store.get('capture');
     if (!cap) return null;
-    const { op, message } = await this.api.undoLast(cap.id, kind);
+    const write = this.api.undoLast(cap.id, kind);
+    this.bus.emit('problem-write', write);
+    const { op, message } = await write;
     if (!op) { ui.toast('Nothing to undo', message || 'you have not edited this capture'); return null; }
     ui.toast('Undone', `${op.kind}${op.actor === this.session?.user?.name ? '' : ` by ${op.actor}`}`);
     this.bus.emit('op', op);
@@ -654,7 +662,9 @@ class App {
 
   async undoOp(opId) {
     const cap = this.store.get('capture');
-    const { op } = await this.api.undoOp(cap.id, opId);
+    const write = this.api.undoOp(cap.id, opId);
+    this.bus.emit('problem-write', write);
+    const { op } = await write;
     this.bus.emit('op', op);
     this.renderInspector();
     return op;
@@ -662,7 +672,9 @@ class App {
 
   async redo(opId) {
     const cap = this.store.get('capture');
-    const { op } = await this.api.redoOp(cap.id, opId);
+    const write = this.api.redoOp(cap.id, opId);
+    this.bus.emit('problem-write', write);
+    const { op } = await write;
     this.bus.emit('op', op);
     this.renderInspector();
     return op;

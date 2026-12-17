@@ -82,7 +82,12 @@ export default {
       for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const next = !!p.px[y * p.w + x]; if (next !== on) { runs.push(n); n = 0; on = next; } n++; } runs.push(n);
       return { box: [x0, y0, w, h], rle: runs.join(',') }; };
     const save = async () => { const p = S.paint; if (!p || !p.dirty) return; const cap = ctx.store.get('capture');
-      await ctx.call(`/${cap.id}/set`, { method: 'POST', body: { stream: p.stream, frame: p.frame, payload: payload() } }); S.paint = null; S.mode = 'inspect'; paintCursor(); await load(); };
+      const write = ctx.call(`/${cap.id}/set`, {
+        method: 'POST', body: { stream: p.stream, frame: p.frame, payload: payload() },
+      });
+      ctx.emit('problem-write', write);
+      await write;
+      S.paint = null; S.mode = 'inspect'; paintCursor(); await load(); };
     const discard = () => { S.paint = null; S.mode = 'inspect'; paintCursor(); ctx.invalidate(); app().renderInspector(); };
     ctx.setPointerHandler('ignore-zones', ({ phase, world, cell }) => {
       if (S.mode !== 'paint' && S.mode !== 'erase') return false;

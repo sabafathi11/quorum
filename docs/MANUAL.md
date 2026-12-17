@@ -808,6 +808,7 @@ through.
 |---|---|---|
 | **Export CVAT XML** | `cvat_xml` | one XML per stream, keyed to that stream's own frames. |
 | **Export consistent_ids.json** | `identity` | `consistent_ids_<stamp>.json` in Quorum's own export directory — it never overwrites a file the desktop tools own. |
+| **Export ignore zones** | `ignore_zones` | one portable JSON file in source-pixel coordinates, with exact RLE zone masks and their per-camera keyframes. |
 
 **Leave the CVAT exporter's layer id at 0.** That exports *what is on screen*:
 every mask layer, minus tracks that were replaced by a cut or a join, deleted,

@@ -122,7 +122,7 @@ class Host:
     # fold, not a fact: nothing here is state the log cannot rebuild.
     def stream_offsets(self, capture_id: int) -> dict[str, float]:
         out: dict[str, float] = {}
-        for op in self.ops_since(capture_id, 0):
+        for op in self.replay_ops(capture_id, "core"):
             if op["kind"] != "core.stream_offset":
                 continue
             p = op["payload"] or {}
@@ -133,6 +133,12 @@ class Host:
 
     def apply_stream_offsets(self, capture_id: int) -> dict[str, float]:
         """Fold the offset ops onto the streams and rebuild their frame maps."""
+        with self.db.tx():
+            applied = self._write_stream_offsets(capture_id)
+        self.publish(capture_id, {"t": "streams", "capture_id": capture_id, "offsets": applied})
+        return applied
+
+    def _write_stream_offsets(self, capture_id: int) -> dict[str, float]:
         want = self.stream_offsets(capture_id)
         cap = self.db.one("SELECT n_frames, fps FROM captures WHERE id=?", capture_id)
         if cap is None:
@@ -150,10 +156,11 @@ class Host:
                 applied[st["key"]] = off
                 continue
             fm = probe.frame_map(stamps, cap["n_frames"], cap["fps"], off)
-            self.db.run("UPDATE streams SET time_offset=?, frame_map=? WHERE id=?",
-                        off, fm.tobytes(), st["id"])
+            frame_map = fm.tobytes()
+            if off != st["time_offset"] or frame_map != st["frame_map"]:
+                self.db.run("UPDATE streams SET time_offset=?, frame_map=? WHERE id=?",
+                            off, frame_map, st["id"])
             applied[st["key"]] = off
-        self.publish(capture_id, {"t": "streams", "capture_id": capture_id, "offsets": applied})
         return applied
 
     # -- assets --------------------------------------------------------------
@@ -187,19 +194,37 @@ class Host:
     # -- ops -----------------------------------------------------------------
     def append_op(self, capture_id: int, kind: str, payload: dict,
                   actor: str, layer_id: int | None = None,
-                  transient: dict | None = None) -> dict:
-        oid = self.db.insert("ops", capture_id=capture_id, layer_id=layer_id, actor=actor,
-                             ts=now(), kind=kind, payload=json.dumps(payload))
-        op = {"id": oid, "capture_id": capture_id, "layer_id": layer_id, "actor": actor,
-              "ts": now(), "kind": kind, "payload": payload, "undone": 0}
-        # A caller may attach delivery-only information (for example, the
-        # browser request that originated an edit).  It is deliberately not
-        # stored in the op log: other clients need it only to recognise the
-        # initial WebSocket echo, never to replay history.
+                  transient: dict | None = None, *, project: bool = False,
+                  broadcast: bool = True) -> dict:
+        with self.db.tx():
+            ts = now()
+            oid = self.db.insert("ops", capture_id=capture_id, layer_id=layer_id, actor=actor,
+                                 ts=ts, kind=kind, payload=json.dumps(payload))
+            op = {"id": oid, "capture_id": capture_id, "layer_id": layer_id, "actor": actor,
+                  "ts": ts, "kind": kind, "payload": payload, "undone": 0}
+            if project:
+                self._project_op(op)
         if transient:
             op.update(transient)
-        self.publish(capture_id, {"t": "op", "op": op})
+        if broadcast:
+            self._publish_op(op)
         return op
+
+    def _publish_op(self, op, **event):
+        capture_id = op["capture_id"]
+        if "offsets" in op:
+            self.publish(capture_id, {"t": "streams", "capture_id": capture_id, "offsets": op["offsets"]})
+        self.publish(capture_id, {"t": "op", "op": op, **event})
+
+    def _project_op(self, op: dict) -> None:
+        if op["kind"] == "core.stream_offset":
+            op["offsets"] = self._write_stream_offsets(op["capture_id"])
+            return
+        plugin = self.plugins.get(op["kind"].split(".", 1)[0])
+        if plugin and plugin.op_projection:
+            result = plugin.op_projection(self, op)
+            if result is not None:
+                op["materialised"] = result
 
     def ops_since(self, capture_id: int, since: int = 0, limit: int = 5000,
                   include_undone: bool = False) -> list[dict]:
@@ -217,22 +242,32 @@ class Host:
             out.append(d)
         return out
 
+    def replay_ops(self, capture_id: int, namespace: str, since: int = 0):
+        """Read a complete namespace history in bounded pages for state folds."""
+        while True:
+            rows = self.db.all(
+                "SELECT id, kind, payload FROM ops WHERE capture_id=? AND id>? "
+                "AND undone=0 AND kind GLOB ? ORDER BY id LIMIT 1000",
+                capture_id, since, namespace + ".*")
+            for row in rows:
+                yield {**dict(row), "payload": json.loads(row["payload"])}
+            if len(rows) < 1000:
+                return
+            since = rows[-1]["id"]
+
     def set_undone(self, capture_id: int, op_id: int, undone: bool, actor: str) -> dict:
         """Mark one op undone (or done again) and tell the room. An op is never
         deleted — who did what, and who took it back, are both part of the log."""
-        r = self.db.one("SELECT * FROM ops WHERE id=? AND capture_id=?", op_id, capture_id)
-        if r is None:
-            raise KeyError(f"no op {op_id} in capture {capture_id}")
-        self.db.run("UPDATE ops SET undone=? WHERE id=?", 1 if undone else 0, op_id)
-        op = dict(r)
-        op["payload"] = json.loads(op["payload"])
-        op["undone"] = 1 if undone else 0
-        # The core's own ops are the only ones it folds. Undoing a clock
-        # correction has to actually move the pictures back, or "Ctrl+Z" would
-        # be a lie for the one op kind the core owns.
-        if op["kind"].startswith("core."):
-            self.apply_stream_offsets(capture_id)
-        self.publish(capture_id, {"t": "op", "op": op, "undo": True, "by": actor})
+        with self.db.tx():
+            r = self.db.one("SELECT * FROM ops WHERE id=? AND capture_id=?", op_id, capture_id)
+            if r is None:
+                raise KeyError(f"no op {op_id} in capture {capture_id}")
+            self.db.run("UPDATE ops SET undone=? WHERE id=?", 1 if undone else 0, op_id)
+            op = dict(r)
+            op["payload"] = json.loads(op["payload"])
+            op["undone"] = 1 if undone else 0
+            self._project_op(op)
+        self._publish_op(op, undo=True, by=actor)
         return op
 
     def last_op_of(self, capture_id: int, actor: str, prefix: str = "") -> dict | None:

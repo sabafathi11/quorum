@@ -145,6 +145,7 @@ class Plugin:
         self.providers: dict[str, Callable] = {}
         self.io: dict[str, Callable] = {}
         self.validators: dict[str, Callable] = {}
+        self.op_projection: Callable | None = None
         self.readiness_fns: list[Callable] = []
         self.on_start: list[Callable] = []
         self.on_delete: list[Callable] = []

@@ -243,7 +243,6 @@ def test_walk_uses_current_zone_at_each_track_boundary():
     with tempfile.TemporaryDirectory() as tmp:
         host = _host(tmp)
         I = _identity(host)
-        I.forget_intervals()
         cid, _ = _capture(host, {"a": [(10, 0), (40, 1)], "b": [(20, 0), (50, 1)]})
         host.append_op(cid, "ignore_zones.set", {"stream": "cam1", "frame": 0,
                        "payload": {"box": [0, 0, 2, 2], "rle": "0,4"}}, "tester")
@@ -258,7 +257,6 @@ def test_walk_without_zones_does_not_fetch_each_mask():
     with tempfile.TemporaryDirectory() as tmp:
         host = _host(tmp)
         I = _identity(host)
-        I.forget_intervals()
         cid, _ = _capture(host, {"a": [(0, 0), (40, 1)], "b": [(10, 0), (50, 1)]})
         queries = []
         original_one = host.db.one
@@ -268,6 +266,185 @@ def test_walk_without_zones_does_not_fetch_each_mask():
         host.db.one = counted
         assert I.scan(host, cid, limit=4)["problems"]
         assert not any("SELECT payload, outside FROM shapes" in q for q in queries), queries
+
+
+def test_index_matches_frame_reference_after_edits_and_filter_changes():
+    import json
+    import random
+    import numpy as np
+    from quorum.filters import ObjectFilter
+
+    with tempfile.TemporaryDirectory() as tmp:
+        host = _host(tmp)
+        I = _identity(host)
+        Z = sys.modules[host.plugins["ignore_zones"].module_name]
+        rng = random.Random(51)
+        tracks = {f"t{i}": [(f, int(rng.random() < .2)) for f in sorted(rng.sample(range(22), 5))]
+                  for i in range(8)}
+        cid, lay = _capture(host, tracks)
+        frame_map = sorted(rng.choices(range(22), k=25))
+        host.db.run("UPDATE captures SET n_frames=? WHERE id=?", len(frame_map), cid)
+        host.db.run("UPDATE streams SET frame_map=? WHERE capture_id=?",
+                    np.asarray(frame_map, dtype="<i4").tobytes(), cid)
+        rows = host.db.all("SELECT id, key, label, first_frame, last_frame FROM objects ORDER BY id")
+        for row in rows:
+            oid = row["id"]
+            host.db.run("UPDATE objects SET label=? WHERE id=?", "person" if oid % 2 else "other", oid)
+            for f, _ in tracks[row["key"]]:
+                shape = {"box": [rng.randrange(3), 0, 2, 2], "rle": "0,4"}
+                host.db.run("UPDATE shapes SET payload=? WHERE object_id=? AND frame=?",
+                            json.dumps(shape), oid, f)
+        zone = {"box": [0, 0, 3, 2], "rle": "0,3,1,2"}
+        host.append_op(cid, "ignore_zones.set", {"stream": "cam1", "frame": 4, "payload": zone}, "test")
+        z2 = host.append_op(cid, "ignore_zones.set",
+                            {"stream": "cam1", "frame": 13, "payload": {**zone, "rle": "0,6"}}, "test")
+        for i in range(5):
+            host.append_op(cid, "identity.assign",
+                           {"items": [["cam1", f"t{i}"]], "cid": 1 + i % 2}, "test")
+        host.append_op(cid, "identity.outside", {"items": [["cam1", "t5"]]}, "test")
+
+        def check(raw_filter=""):
+            assignments = I.state_for(host, cid)["assignments"]["cam1"]
+            zones = Z.state_for(host, cid)["zones"]
+            want = ObjectFilter.parse(raw_filter)
+            objects = host.db.all("SELECT * FROM objects ORDER BY id")
+            ref = []
+            previous = None
+            for f, sf in enumerate(frame_map):
+                unset, groups = [], {}
+                for o in objects:
+                    oid, key = o["id"], o["key"]
+                    if not want.allows(label=o["label"], layer_id=lay, stream="cam1", key=key):
+                        continue
+                    if not o["first_frame"] <= sf <= o["last_frame"]:
+                        continue
+                    held = host.db.one("SELECT outside,payload FROM shapes WHERE object_id=? AND frame<=? "
+                                       "ORDER BY frame DESC LIMIT 1", oid, sf)
+                    if held["outside"] or Z.contains(Z.zone_from_state(zones, "cam1", sf),
+                                                     json.loads(held["payload"])):
+                        continue
+                    v = assignments.get(key)
+                    if v is None:
+                        unset.append(oid)
+                    elif v != I.OUTSIDE:
+                        groups.setdefault(v, []).append(oid)
+                dup = [v for v, ids in groups.items() if len(ids) > 1]
+                if dup:
+                    answer = ("duplicate", min(dup), groups[min(dup)])
+                elif unset:
+                    answer = ("unset", None, unset[:1])
+                else:
+                    answer = None
+                if answer and answer != previous:
+                    ref.append((f, *answer))
+                previous = answer
+            for start in range(-1, len(frame_map) + 1):
+                for direction in (-1, 1):
+                    expected = [r for r in ref if (r[0] - start) * direction >= 0]
+                    actual = I.scan(host, cid, frame=start, direction=direction, limit=4,
+                                    filter=raw_filter)["problems"]
+                    assert [(p["frame"], p["kind"], p.get("cid"), p["objects"]) for p in actual] == (
+                        expected if direction > 0 else expected[::-1])[:4]
+
+        check()
+        check('{"labels":{"include":["person"]}}')
+        host.set_undone(cid, z2["id"], True, "test")
+        host.append_op(cid, "identity.link", {"items": [["cam1", "t2"], ["cam1", "t3"]]}, "test")
+        check()
+        host.set_undone(cid, z2["id"], False, "test")
+        host.db.run("UPDATE shapes SET outside=1-outside WHERE object_id=1 AND frame=?",
+                    tracks["t0"][0][0])
+        check()
+
+
+def test_ignore_zone_and_shape_changes_create_stops_within_a_track():
+    import json
+
+    with tempfile.TemporaryDirectory() as tmp:
+        host = _host(tmp)
+        I = _identity(host)
+        cid, _ = _capture(host, {"a": [(10, 0), (25, 0), (50, 1)]})
+        zone = {"box": [0, 0, 2, 2], "rle": "0,4"}
+        host.append_op(cid, "ignore_zones.set",
+                       {"stream": "cam1", "frame": 0, "payload": zone}, "test")
+        assert I.scan(host, cid)["problems"] == []
+        host.db.run("UPDATE shapes SET payload=? WHERE frame=25",
+                    json.dumps({"box": [3, 3, 2, 2], "rle": "0,4"}))
+        assert I.scan(host, cid)["problems"][0]["frame"] == 25
+        host.append_op(cid, "ignore_zones.set",
+                       {"stream": "cam1", "frame": 20, "payload": {**zone, "rle": "0,2,2"}}, "test")
+        assert I.scan(host, cid)["problems"][0]["frame"] == 20
+
+
+def test_index_survives_long_history_undo_and_redo_without_loading_masks():
+    with tempfile.TemporaryDirectory() as tmp:
+        host = _host(tmp)
+        I = _identity(host)
+        cid, _ = _capture(host, {"a": [(10, 0)], "b": [(10, 0)]})
+        host.db.many("INSERT INTO ops(capture_id, actor, ts, kind, payload) VALUES (?, 'test', 0, ?, ?)",
+                     [(cid, "identity.clear", '{"items":[]}')] * 5001)
+        first = host.append_op(cid, "identity.assign", {"items": [["cam1", "a"]], "cid": 1}, "test")
+        host.append_op(cid, "identity.assign", {"items": [["cam1", "b"]], "cid": 1}, "test")
+        assert I.scan(host, cid)["problems"][0]["kind"] == "duplicate"
+        sql = []
+        host.db.conn().set_trace_callback(sql.append)
+        assert I.scan(host, cid, frame=10, direction=-1)["problems"][0]["kind"] == "duplicate"
+        assert len(sql) == 1
+        sql.clear()
+        host.set_undone(cid, first["id"], True, "test")
+        assert I.scan(host, cid)["problems"][0]["kind"] == "unset"
+        host.set_undone(cid, first["id"], False, "test")
+        assert I.scan(host, cid)["problems"][0]["kind"] == "duplicate"
+        assert not any("JOIN shapes" in statement for statement in sql)
+
+
+def test_undo_and_redo_materialize_sam_creation_on_the_server():
+    with tempfile.TemporaryDirectory() as tmp:
+        host = _host(tmp)
+        I = _identity(host)
+        cid, _, _ = _sam_capture(host, {"a": [(10, 0)]})
+        op = host.ops_since(cid)[0]
+        assert I.scan(host, cid)["problems"][0]["frame"] == 10
+        host.set_undone(cid, op["id"], True, "test")
+        assert not I.scan(host, cid)["problems"]
+        host.set_undone(cid, op["id"], False, "test")
+        assert I.scan(host, cid)["problems"][0]["frame"] == 10
+
+
+def test_concurrent_requests_share_build_and_retry_if_an_edit_commits():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    with tempfile.TemporaryDirectory() as tmp:
+        host = _host(tmp)
+        I = _identity(host)
+        cid, _ = _capture(host, {"a": [(10, 0), (30, 1)]})
+        started, resume = Event(), Event()
+        builds = []
+        original = I._source_intervals
+
+        def pause_build(*args, **kwargs):
+            builds.append(1)
+            started.set()
+            assert resume.wait(5)
+            return original(*args, **kwargs)
+
+        I._source_intervals = pause_build
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(I.scan, host, cid)
+                try:
+                    assert started.wait(5)
+                    second = pool.submit(I.scan, host, cid)
+                    host.append_op(cid, "identity.assign",
+                                   {"items": [["cam1", "a"]], "cid": 1}, "test")
+                finally:
+                    resume.set()
+                assert not first.result(timeout=5)["problems"]
+                assert not second.result(timeout=5)["problems"]
+            assert builds == [1]
+        finally:
+            I._source_intervals = original
 
 
 if __name__ == "__main__":

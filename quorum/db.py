@@ -174,6 +174,62 @@ def migrate(c: sqlite3.Connection) -> None:
     c.commit()
 
 
+def _problem_revision_schema():
+    """Changes to problem-index inputs are versioned in the same SQLite write."""
+    statements = ["""CREATE TABLE IF NOT EXISTS problem_revisions (
+        capture_id INTEGER NOT NULL REFERENCES captures(id) ON DELETE CASCADE,
+        domain TEXT NOT NULL,
+        stream_id INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        PRIMARY KEY (capture_id, domain, stream_id)
+    ) WITHOUT ROWID"""]
+    inputs = [
+        ("captures", "NEW.id", "'timeline'", "0", ("UPDATE OF n_frames",), ""),
+        ("streams", "{row}.capture_id", "'timeline'", "0",
+         ("INSERT", "UPDATE OF key, frame_map, enabled, n_frames", "DELETE"), ""),
+        ("layers", "{row}.capture_id", "'layers'", "0",
+         ("INSERT", "UPDATE OF key, type", "DELETE"), "{row}.type='mask.rle'"),
+        ("objects", "l.capture_id", "'geometry'", "{row}.stream_id",
+         ("INSERT", "UPDATE", "DELETE"), "l.type='mask.rle'"),
+        ("shapes", "l.capture_id", "'geometry'", "o.stream_id",
+         ("INSERT", "UPDATE", "DELETE"), "l.type='mask.rle'"),
+        ("docs", "{row}.capture_id", "'masks'", "0", ("INSERT", "UPDATE", "DELETE"),
+         "{row}.ns='masks' AND {row}.key='shadow'"),
+        ("ops", "{row}.capture_id", "substr({row}.kind,1,instr({row}.kind,'.')-1)", "0",
+         ("INSERT", "UPDATE OF undone", "DELETE"),
+         "substr({row}.kind,1,instr({row}.kind,'.')-1) IN ('identity','masks','ignore_zones')"),
+        ("ops", "{row}.capture_id", "'identity_replay'", "0", ("UPDATE OF undone", "DELETE"),
+         "{row}.kind GLOB 'identity.*'"),
+    ]
+    for table, capture, domain, stream, events, condition in inputs:
+        for event in events:
+            verb = event.split()[0].lower()
+            row = "OLD" if verb == "delete" else "NEW"
+            cap, kind, sid, predicate = (part.format(row=row) for part in
+                                          (capture, domain, stream, condition))
+            source = ""
+            if table == "objects":
+                source = f" FROM layers l WHERE l.id={row}.layer_id"
+            elif table == "shapes":
+                source = (" FROM objects o JOIN layers l ON l.id=o.layer_id"
+                          f" WHERE o.id={row}.object_id")
+            source += (" AND " if source else " WHERE ") + (
+                f"EXISTS (SELECT 1 FROM captures WHERE id={cap})")
+            if table == "layers" and verb == "update":
+                # Changing away from mask.rle also invalidates an existing index.
+                predicate = f"({predicate} OR OLD.type='mask.rle')"
+            if predicate:
+                source += " AND " + predicate
+            name = "identity_replay" if domain == "'identity_replay'" else table
+            statements.append(f"""CREATE TRIGGER IF NOT EXISTS problem_{name}_{verb}
+                AFTER {event} ON {table} BEGIN
+                INSERT INTO problem_revisions(capture_id, domain, stream_id, version)
+                SELECT {cap}, {kind}, {sid}, 1{source}
+                ON CONFLICT(capture_id, domain, stream_id)
+                DO UPDATE SET version=version+1;
+                END""")
+    return ";\n".join(statements) + ";"
+
 class Database:
     """Thread-local connections over one file. WAL, so readers never block."""
 
@@ -181,10 +237,11 @@ class Database:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
-        self._write_lock = threading.Lock()
+        self._write_lock = threading.RLock()
         with self.conn() as c:
             c.executescript(SCHEMA)
             migrate(c)
+            c.executescript(_problem_revision_schema())
 
     def conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "conn", None)
@@ -213,9 +270,16 @@ class Database:
     def run(self, sql: str, *args) -> sqlite3.Cursor:
         with self._write_lock:
             c = self.conn()
-            cur = c.execute(sql, args)
-            c.commit()
-            return cur
+            in_tx = c.in_transaction
+            try:
+                cur = c.execute(sql, args)
+                if not in_tx:
+                    c.commit()
+                return cur
+            except BaseException:
+                if not in_tx:
+                    c.rollback()
+                raise
 
     def insert(self, table: str, **cols) -> int:
         keys = ",".join(cols)
@@ -226,8 +290,15 @@ class Database:
     def many(self, sql: str, rows) -> None:
         with self._write_lock:
             c = self.conn()
-            c.executemany(sql, rows)
-            c.commit()
+            in_tx = c.in_transaction
+            try:
+                c.executemany(sql, rows)
+                if not in_tx:
+                    c.commit()
+            except BaseException:
+                if not in_tx:
+                    c.rollback()
+                raise
 
     def tx(self):
         """`with db.tx() as c:` — one exclusive write transaction."""
@@ -240,13 +311,25 @@ class _Tx:
 
     def __enter__(self) -> sqlite3.Connection:
         self.db._write_lock.acquire()
-        self.c = self.db.conn()
-        self.c.execute("BEGIN")
-        return self.c
+        try:
+            self.c = self.db.conn()
+            self.nested = self.c.in_transaction
+            self.c.execute("SAVEPOINT quorum_write" if self.nested else "BEGIN IMMEDIATE")
+            return self.c
+        except BaseException:
+            self.db._write_lock.release()
+            raise
 
     def __exit__(self, exc, *_):
         try:
-            self.c.rollback() if exc else self.c.commit()
+            if self.nested:
+                if exc:
+                    self.c.execute("ROLLBACK TO quorum_write")
+                self.c.execute("RELEASE quorum_write")
+            elif exc:
+                self.c.rollback()
+            else:
+                self.c.commit()
         finally:
             self.db._write_lock.release()
         return False
