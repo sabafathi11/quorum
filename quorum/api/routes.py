@@ -12,6 +12,7 @@ from .. import probe
 from ..db import now, row_to_dict
 from ..filters import ObjectFilter
 from ..jobs import Blocked
+from ..model_sessions import request_session
 from ..sdk import Conflict
 from .deps import current_user, require
 from .media import serve_file
@@ -647,7 +648,7 @@ def submit_job(request: Request, body: dict = Body(...), user: dict = Depends(cu
     host = _host(request)
     try:
         job = host.jobs.submit(body["plugin"], body["kind"], body.get("params") or {},
-                               body.get("capture_id"), user["name"])
+                               body.get("capture_id"), user["name"], request_session(request, user))
     except Blocked as e:
         # Not a 400: the request was well formed, the world is not ready for it.
         # The reason names the missing thing and what to do about it.
@@ -655,6 +656,14 @@ def submit_job(request: Request, body: dict = Body(...), user: dict = Depends(cu
     except KeyError as e:
         raise HTTPException(404, str(e))
     return {"job": job}
+
+
+@router.post("/model-session/finish")
+def finish_model_session(request: Request, user: dict = Depends(current_user)):
+    session = request_session(request, user)
+    if session is None:
+        raise HTTPException(400, "a Quorum tab ID is required")
+    return _host(request).model_sessions.finish(session)
 
 
 @router.get("/jobs/{jid}")

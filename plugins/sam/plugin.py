@@ -55,6 +55,7 @@ from fastapi import Body, Depends, HTTPException, Request
 
 from quorum import probe
 from quorum.api.deps import current_user
+from quorum.model_sessions import request_session
 from quorum.sdk import Plugin, Tool
 
 PLUGIN = Plugin(
@@ -287,6 +288,16 @@ def _service_health(url: str) -> dict:
 @PLUGIN.route.post("/{capture_id}/interact")
 def interact(capture_id: int, request: Request, body: dict = Body(...),
              user: dict = Depends(current_user)):
+    host = request.app.state.host
+    work = host.model_sessions.begin(request_session(request, user), "sam")
+    try:
+        return interact_mask(host, capture_id, body, work)
+    finally:
+        if work:
+            work.close()
+
+
+def interact_mask(host, capture_id, body, work):
     """Points in, one mask out. Writes nothing.
 
     Coordinates are that **stream's own pixels** — the browser divides out the
@@ -294,7 +305,6 @@ def interact(capture_id: int, request: Request, body: dict = Body(...),
     the cell, and a plugin that had to be told the zoom level would be wrong
     the moment somebody resized a window.
     """
-    host = request.app.state.host
     st = _stream(host.db, capture_id, str(body.get("stream", "")))
     src = _source(st)
     pos = [[float(p[0]), float(p[1])] for p in (body.get("pos") or [])]
@@ -325,7 +335,9 @@ def interact(capture_id: int, request: Request, body: dict = Body(...),
         raise HTTPException(409, str(e))
     t_cut = time.time()
     try:
-        payload = endpoint(host.plugins["sam"]).interact(
+        sam = endpoint(host.plugins["sam"])
+        sam.model_work = work
+        payload = sam.interact(
             jpeg,
             pos=[[p[0] - ox, p[1] - oy] for p in pos],
             neg=[[p[0] - ox, p[1] - oy] for p in neg],
@@ -469,6 +481,7 @@ def track(ctx):
     timeout = float(ctx.settings("track_timeout", 180) or 180)
     ctx.progress(0.35, f"tracking {len(want)} frames (batches of {max(2, batch_frames)})")
     sam = endpoint(ctx.plugin)
+    sam.model_work = ctx.model_work
     got = _track_in_batches(ctx, sam, jpegs, seed, batch_frames, timeout)
     if len(got) != len(want):
         raise RuntimeError(

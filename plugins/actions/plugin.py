@@ -216,7 +216,8 @@ def recognize(ctx, body):
     ctx.check()
     images, evidence = tracks.sample(st, shapes, start, end, scale, ctx.check)
     ctx.progress(.5, f"Recognizing {st['key']}:{o['key']}") if ctx.params.get("_single") else ctx.check()
-    answer = schema.prediction(endpoint(ctx.host, cid).call("/predict", {"images": images, "prompts": vocab}), vocab)
+    answer = schema.prediction(endpoint(ctx.host, cid).call(
+        "/predict", {"images": images, "prompts": vocab}, model_work=ctx.model_work), vocab)
     ctx.check()
     evidence.update({**answer, "prompts": vocab,
                      "track_fingerprint": tracks.fingerprint(st, shapes, start, end)})

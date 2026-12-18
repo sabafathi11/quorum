@@ -91,6 +91,7 @@ class Sam:
     def __init__(self, url: str, timeout: float = 900.0, probe_timeout: float = 3.0):
         self.url = (url or "").strip()
         self.timeout = float(timeout)
+        self.model_work = None
         # Only the readiness probe uses this. It is short because a *down*
         # endpoint costs it on every check and a dead workspace should say so
         # quickly — but "short" is a LAN's opinion. A service reached across a
@@ -105,9 +106,10 @@ class Sam:
                 "no SAM endpoint is configured — set [plugins.sam] url in quorum.toml "
                 "(or SAM_URL in the environment) to the function's address, e.g. "
                 "http://nuclio-nuclio-pth-comfyorg-sam3-1-v2:8080/")
-        req = urllib.request.Request(
-            self.url, data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if self.model_work and payload:
+            headers.update(self.model_work.headers(self.url))
+        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(), headers=headers)
         try:
             with _DIRECT.open(req, timeout=timeout or self.timeout) as r:
                 body = r.read().decode(errors="replace")

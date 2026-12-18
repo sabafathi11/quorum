@@ -16,7 +16,8 @@
 services:
   sam-service:
     build:
-      context: .
+      context: ../../..
+      dockerfile: plugins/sam/service/Dockerfile
       args:
         # The image the model was measured on. This layer adds three files to
         # it; it never rebuilds torch or re-downloads the 4 GB checkpoint.
@@ -37,6 +38,7 @@ services:
       # of the process and the per-job flag was removed rather than silently
       # ignored. Raising it costs VRAM on every request, not just the batch.
       SAM_MAX_OBJECTS: "${SAM_MAX_OBJECTS:-20}"
+      SAM_IDLE_SECONDS: "${SAM_IDLE_SECONDS:-600}"
       SAM_ANNOTATOR: /annotator
       # Without this the handler's own `traceback.print_exc()` sits in a block
       # buffer and never reaches `docker logs`: stdout is a pipe here, not a

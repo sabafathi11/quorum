@@ -380,6 +380,7 @@ class JobContext(Ctx):
         self.params = params
         self.capture_id = capture_id
         self._cancel = threading.Event()
+        self.model_work = None
         self.lines: list[str] = []
 
     # -- progress ------------------------------------------------------------

@@ -11,6 +11,7 @@ from . import probe
 from .config import Config
 from .db import Database, now
 from .jobs import JobRunner
+from .model_sessions import ModelSessions
 from .plugins import load_all
 from .realtime import Hub
 from .sdk import Ctx, Plugin
@@ -21,6 +22,7 @@ class Host:
         self.cfg = cfg
         self.db = Database(cfg.db_path)
         self.hub = Hub()
+        self.model_sessions = ModelSessions(self.db)
         self.jobs = JobRunner(self, cfg.jobs_workers)
         # `plugin_settings` is for a caller that has its own (the tests); the
         # ordinary source is the config file's `[plugins.<id>]` tables. Passing

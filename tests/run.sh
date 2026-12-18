@@ -45,6 +45,8 @@ run "unit — mask editing: cuts, joins, undo, the effective set" $PY tests/test
 run "unit — SAM: the codec, the exact frame, one-op propagation" $PY tests/test_sam.py
 run "unit — SAM service: the auto protocol over HTTP" $PY tests/test_service.py
 run "unit — actions: intervals, InternVideo protocol, review and dataset exports" $PY tests/test_actions.py
+run "unit — GPU sessions across queued jobs and reconnects" $PY tests/test_model_sessions.py
+run "unit — model gateway worker lifecycle" $PY tests/test_model_service_proxy.py
 run "unit — identity: the Shift+Space walk, per layer" $PY tests/test_identity.py
 run "property — random edit sessions against every invariant" $PY tests/test_props.py
 

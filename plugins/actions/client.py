@@ -15,10 +15,12 @@ class InternVideo:
             raise ValueError("set an InternVideo service URL such as http://100.x.y.z:32951")
         self.token, self.timeout = token, timeout
 
-    def call(self, path, body=None, timeout=None):
+    def call(self, path, body=None, timeout=None, model_work=None):
         headers = {"Content-Type": "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        if model_work:
+            headers.update(model_work.headers(self.url))
         req = urllib.request.Request(self.url + path, headers=headers,
                                      data=None if body is None else json.dumps(body).encode())
         try:

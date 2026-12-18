@@ -13,6 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from .db import Database, now
+from .model_sessions import MODEL_JOBS, SERVICES
 from .sdk import Cancelled, JobContext
 
 
@@ -31,7 +32,7 @@ class JobRunner:
 
     # -- api -----------------------------------------------------------------
     def submit(self, plugin_id: str, kind: str, params: dict,
-               capture_id: int | None, actor: str) -> dict:
+               capture_id: int | None, actor: str, model_session: str | None = None) -> dict:
         plugin = self.host.plugins.get(plugin_id)
         if plugin is None or kind not in plugin.jobs:
             raise KeyError(f"no job {plugin_id}.{kind}")
@@ -47,9 +48,19 @@ class JobRunner:
                        params=json.dumps(params), state="queued", progress=0.0, message="",
                        result="{}", actor=actor, created=t, updated=t)
         ctx = JobContext(self.host, plugin, jid, params, capture_id, actor)
+        if (plugin_id, kind) in MODEL_JOBS:
+            ctx.model_work = self.host.model_sessions.begin(model_session, SERVICES[plugin_id])
         with self.lock:
             self.live[jid] = ctx
-        self.pool.submit(self._run, ctx, plugin.jobs[kind])
+        try:
+            self.pool.submit(self._run, ctx, plugin.jobs[kind])
+        except RuntimeError:
+            with self.lock:
+                self.live.pop(jid, None)
+            if ctx.model_work:
+                ctx.model_work.close()
+            self.update(jid, state="failed", message="job runner is shutting down")
+            raise
         job = self.get(jid)
         self.host.publish(capture_id, {"t": "job", "job": job})
         return job
@@ -96,8 +107,8 @@ class JobRunner:
             self.host.publish(job["capture_id"], {"t": "job", "job": job})
 
     def _run(self, ctx: JobContext, fn) -> None:
-        self.update(ctx.job_id, state="running", message="started")
         try:
+            self.update(ctx.job_id, state="running", message="started")
             result = fn(ctx) or {}
             self.update(ctx.job_id, state="done", progress=1.0,
                         result=json.dumps(result), message=result.get("message", "done"))
@@ -111,3 +122,5 @@ class JobRunner:
         finally:
             with self.lock:
                 self.live.pop(ctx.job_id, None)
+            if ctx.model_work:
+                ctx.model_work.close()

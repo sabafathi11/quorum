@@ -3,6 +3,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -18,7 +19,8 @@ if KIND not in ('sam', 'internvideo'):
     raise SystemExit('expected sam or internvideo')
 PREFIX = 'SAM' if KIND == 'sam' else 'INTERNVIDEO'
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / ('plugins/sam/service/server.py' if KIND == 'sam' else 'plugins/actions/service/server.py')
+WORKER = Path(os.environ.get(PREFIX + '_WORKER') or
+              ROOT / ('plugins/sam/service/server.py' if KIND == 'sam' else 'plugins/actions/service/server.py'))
 LISTEN = os.environ.get(PREFIX + '_LISTEN', '127.0.0.1')
 PORT = int(os.environ.get(PREFIX + '_PORT', '32950' if KIND == 'sam' else '32951'))
 IDLE = float(os.environ.get(PREFIX + '_IDLE_SECONDS', '600'))
@@ -31,6 +33,8 @@ worker_port = None
 active = 0
 last_used = time.monotonic()
 jobs = {}
+participants = set()  # None represents callers without session support.
+SESSION_HEADER = 'X-Quorum-Model-Session'
 stopping = False
 
 
@@ -66,8 +70,9 @@ def ensure_worker():
     # start_lock serializes startup without blocking health or job status.
     if worker is not None and worker.poll() is None:
         return worker_port
-    if worker is not None:
-        fail_jobs('model worker exited unexpectedly')
+    with lock:
+        if worker is not None:
+            fail_jobs('model worker exited unexpectedly')
     sock = socket.socket()
     sock.bind(('127.0.0.1', 0))
     port = sock.getsockname()[1]
@@ -75,7 +80,8 @@ def ensure_worker():
     env = os.environ.copy()
     env.update({PREFIX + '_LISTEN': '127.0.0.1', PREFIX + '_PORT': str(port), PREFIX + '_IDLE_SECONDS': '0'})
     proc = subprocess.Popen([sys.executable, str(WORKER)], env=env)
-    worker, worker_port = proc, port
+    with lock:
+        worker, worker_port = proc, port
     deadline = time.monotonic() + 120
     headers = {}
     if KIND == 'internvideo' and os.environ.get('INTERNVIDEO_TOKEN'):
@@ -97,6 +103,7 @@ def ensure_worker():
 
 def release_worker():
     global worker, worker_port
+    participants.clear()
     proc = worker
     if proc is None:
         return
@@ -111,6 +118,16 @@ def release_worker():
     worker = worker_port = None
 
 
+def release_if_idle():
+    """Called with lock held, including after a finish or completed request."""
+    if worker is None or active or any(j.get('state') not in TERMINAL for j in jobs.values()):
+        return False
+    if participants and not (IDLE > 0 and time.monotonic() - last_used >= IDLE):
+        return False
+    release_worker()
+    return True
+
+
 def maintain():
     global last_used
     while not stopping:
@@ -119,6 +136,8 @@ def maintain():
             if worker is None:
                 continue
             if worker.poll() is not None:
+                if active:
+                    continue  # A request may already be starting its replacement.
                 fail_jobs('model worker exited unexpectedly')
                 release_worker()
                 continue
@@ -137,10 +156,7 @@ def maintain():
                             last_used = time.monotonic()
                     except (OSError, ValueError, http.client.HTTPException):
                         pass
-            if (IDLE > 0 and active == 0 and
-                    not any(j.get('state') not in TERMINAL for j in jobs.values()) and
-                    time.monotonic() - last_used >= IDLE):
-                release_worker()
+            release_if_idle()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -210,19 +226,40 @@ class Handler(BaseHTTPRequestHandler):
             if length < 0 or (KIND == 'internvideo' and length > 1_000_000):
                 return self.send(413, {'error': 'invalid request size'})
             body = self.rfile.read(length)
+            session = self.headers.get(SESSION_HEADER)
+            if session is not None and not re.fullmatch(r'[0-9a-f]{64}', session):
+                return self.send(400, {'error': 'invalid model session'})
+            if path == '/session/finish':
+                if session is None:
+                    return self.send(400, {'error': 'a model session is required'})
+                with lock:
+                    if session not in participants:
+                        state = 'already_finished'
+                    else:
+                        participants.remove(session)
+                        if release_if_idle():
+                            state = 'released'
+                        elif participants:
+                            state = 'waiting_for_clients'
+                        else:
+                            state = 'waiting_for_work'
+                return self.send(200, {'state': state})
             if KIND == 'sam' and path == '/' and body.strip() in (b'', b'{}'):
                 return self.send(400, {'error': 'empty request'})
             if KIND == 'internvideo' and path != '/predict':
                 return self.send(404, {'error': 'use POST /predict'})
-            if KIND == 'sam' and path.startswith('/auto/') and path.endswith('/cancel'):
+            cancel = KIND == 'sam' and path.startswith('/auto/') and path.endswith('/cancel')
+            if cancel:
                 jid = path[len('/auto/'):-len('/cancel')]
-                with lock:
+            with lock:
+                if cancel:
                     job = jobs.get(jid)
                     if job is None:
                         return self.send(404, {'error': f'no job {jid}'})
                     if job.get('state') in TERMINAL:
                         return self.send(200, {'id': jid, 'state': job['state'], 'cancelling': False})
-            with lock:
+                else:
+                    participants.add(session)
                 active += 1
             try:
                 with start_lock:
@@ -230,17 +267,19 @@ class Handler(BaseHTTPRequestHandler):
                 headers = {'Content-Type': self.headers.get('Content-Type', 'application/json')}
                 if self.headers.get('Authorization'):
                     headers['Authorization'] = self.headers['Authorization']
-                status, result = call_worker(port, 'POST', self.path, body, headers)
+                # Keep counting inference even if the upstream caller times out.
+                status, result = call_worker(port, 'POST', self.path, body, headers, timeout=None)
                 if KIND == 'sam' and path == '/auto' and status == 200:
                     item = json.loads(result)
                     with lock:
                         jobs[item['id']] = {'id': item['id'], 'state': item['state'], 'error': '',
                                             'lines': [], 'n_lines': 0, 'seconds': 0}
-                self.send(status, result)
             finally:
                 with lock:
                     active -= 1
                     last_used = time.monotonic()
+                    release_if_idle()
+            self.send(status, result)
         except Exception as e:
             print(f'[{KIND}] request failed: {e}', file=sys.stderr, flush=True)
             self.send(503, {'error': f'model service unavailable: {e}'})

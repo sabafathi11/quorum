@@ -150,9 +150,9 @@ def _service(settings) -> str:
     return url.rstrip("/")
 
 
-def _post(url: str, body: dict, timeout: float = 120.0) -> dict:
+def _post(url: str, body: dict, timeout: float = 120.0, headers=None) -> dict:
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", **(headers or {})})
     return _read(req, timeout)
 
 
@@ -195,7 +195,9 @@ class Run:
         self.notes: list[str] = []
 
     def go(self, on_progress) -> str:
-        started = _post(f"{self.base}/auto", self.params, timeout=60)
+        work = self.ctx.model_work
+        started = _post(f"{self.base}/auto", self.params, timeout=60,
+                        headers=work.headers(self.base) if work else None)
         self.job_id = started.get("id")
         if not self.job_id:
             raise NoService(f"the service did not start the job: {started}")

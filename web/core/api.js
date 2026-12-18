@@ -26,6 +26,57 @@ const RETRIES = 2;
 // it, and asking twice just makes two log entries.
 const TRANSIENT = new Set([408, 425, 429, 502, 503, 504]);
 
+function randomTabId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function modelTabId() {
+  const key = 'quorum.modelTab';
+  let stored;
+  try { stored = sessionStorage.getItem(key); } catch { /* storage can be disabled */ }
+  let tab = /^[0-9a-f]{32}$/.test(stored || '') ? stored : randomTabId();
+  let locked = false;
+  if (globalThis.navigator?.locks) {
+    const claim = id => new Promise((resolve, reject) => {
+      navigator.locks.request(`${key}:${id}`, { ifAvailable: true }, lock => {
+        resolve(!!lock);
+        // Hold the claim for the lifetime of this document.
+        if (lock) return new Promise(() => {});
+      }).catch(reject);
+    });
+    try {
+      locked = await claim(tab);
+      if (!locked) {
+        tab = randomTabId();
+        locked = await claim(tab);
+      }
+    } catch { /* use the same-origin tab check below */ }
+  }
+  if (!locked && typeof BroadcastChannel !== 'undefined') {
+    // Duplicating a tab can copy sessionStorage. Ask an existing page before
+    // claiming a stored ID. An ordinary reload has no existing owner.
+    const channel = new BroadcastChannel(key);
+    const probe = randomTabId();
+    let claimed = false;
+    let taken = false;
+    channel.onmessage = ({ data }) => {
+      if (data?.tab !== tab) return;
+      if (data.type === 'probe' && (claimed || probe < data.probe)) {
+        channel.postMessage({ type: 'taken', tab, probe: data.probe });
+      }
+      if (data.type === 'taken' && data.probe === probe) taken = true;
+    };
+    if (tab === stored) {
+      channel.postMessage({ type: 'probe', tab, probe });
+      await sleep(150);
+      if (taken) tab = randomTabId();
+    }
+    claimed = true;
+  }
+  try { sessionStorage.setItem(key, tab); } catch { /* this page still has its ID */ }
+  return tab;
+}
+
 export class Api {
   constructor(token = localStorage.getItem('quorum.token') || '') {
     this.token = token;
@@ -101,6 +152,12 @@ export class Api {
         method, signal: ctl.signal,
         headers: this.headers(body !== undefined ? { 'content-type': 'application/json' } : {}),
       };
+      const modelJob = path === '/api/jobs' && ['sam', 'actions'].includes(body?.plugin);
+      if (method === 'POST' && (modelJob || path === '/api/model-session/finish' ||
+                               /^\/api\/p\/sam\/\d+\/interact$/.test(path))) {
+        this.modelTab ??= modelTabId();
+        init.headers['X-Quorum-Tab'] = await this.modelTab;
+      }
       if (body !== undefined) init.body = JSON.stringify(body);
       let res;
       try {
@@ -165,6 +222,7 @@ export class Api {
   }
   jobs(capture)        { return this.req(`/api/jobs${capture ? `?capture=${capture}` : ''}`); }
   submit(job)          { return this.req('/api/jobs', { method: 'POST', body: job }); }
+  finishModelSession() { return this.req('/api/model-session/finish', { method: 'POST', quiet: true }); }
   cancelJob(jid)       { return this.req(`/api/jobs/${jid}/cancel`, { method: 'POST' }); }
   doc(cid, ns, key)    { return this.req(`/api/captures/${cid}/docs/${ns}/${key}`); }
   putDoc(cid, ns, key, value, version) {

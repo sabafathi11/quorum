@@ -147,6 +147,13 @@ CREATE INDEX IF NOT EXISTS ix_shapes_frame  ON shapes(object_id, frame);
 CREATE INDEX IF NOT EXISTS ix_objects_layer ON objects(layer_id, stream_id);
 CREATE INDEX IF NOT EXISTS ix_ops_capture   ON ops(capture_id, id);
 CREATE INDEX IF NOT EXISTS ix_jobs_capture  ON jobs(capture_id, created);
+
+CREATE TABLE IF NOT EXISTS model_session_targets (
+  session TEXT NOT NULL,
+  service TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  PRIMARY KEY (session, service, endpoint)
+);
 """
 
 

@@ -1,0 +1,8 @@
+**
+!plugins/
+!plugins/sam/
+!plugins/sam/service/
+!plugins/sam/service/server.py
+!plugins/sam/service/model_handler.py
+!scripts/
+!scripts/model-service-proxy.py

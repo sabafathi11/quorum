@@ -17,18 +17,19 @@ FROM ${SAM_IMAGE}
 # moving torch, and the whole value of this image is that it is the one the
 # model was measured on.
 WORKDIR /service
-COPY server.py model_handler.py /service/
+COPY plugins/sam/service/server.py plugins/sam/service/model_handler.py scripts/model-service-proxy.py /service/
 
 ENV PYTHONPATH=/opt/nuclio/sam:/service \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     SAM_PORT=8080 \
+    SAM_LISTEN=0.0.0.0 \
+    SAM_WORKER=/service/server.py \
     SAM_ANNOTATOR=/annotator
 
 EXPOSE 8080
 
-# The model takes ~40 s to load; until it has, /health does not answer, which is
-# exactly what a start-period is for.
+# The gateway answers health checks even when the worker is unloaded.
 HEALTHCHECK --interval=20s --timeout=5s --start-period=180s \
   CMD python3 -c "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=4)" || exit 1
 
-ENTRYPOINT ["python3", "/service/server.py"]
+ENTRYPOINT ["python3", "/service/model-service-proxy.py", "sam"]

@@ -837,6 +837,11 @@ class App {
     return [
       jobs.length ? h('span', { class: 'tag warn' }, `${jobs.length} running`) : null,
       this.store.get('capture') ? displayButton(this) : null,
+      this.manifests?.some(p => p.id === 'sam' || p.id === 'actions') ? h('button', {
+        class: 'btn sm', dataset: { modelFinish: '' }, disabled: !!this.finishingModels,
+        title: 'Release your GPU models when everyone using them is done',
+        onclick: () => this.finishModels(),
+      }, this.finishingModels ? 'Finishing GPU session…' : 'I’m done with GPU') : null,
       h('button', { class: 'btn sm', dataset: { guide: 'guide-reopen' }, title: 'Show getting-started guide',
                     onclick: () => this.onboarding.start() }, '?'),
       h('button', {
@@ -848,6 +853,39 @@ class App {
       }, '◐'),
       h('span', { class: 'hint mono' }, this.session?.user?.name || ''),
     ];
+  }
+
+  async finishModels() {
+    if (this.finishingModels) return;
+    this.finishingModels = true;
+    const redraw = () => {
+      for (const button of document.querySelectorAll('[data-model-finish]')) {
+        button.disabled = this.finishingModels;
+        button.textContent = this.finishingModels ? 'Finishing GPU session…' : 'I’m done with GPU';
+      }
+    };
+    redraw();
+    try {
+      const { services } = await this.api.finishModelSession();
+      const messages = {
+        released: 'GPU worker released',
+        already_finished: 'session already finished',
+        waiting_for_clients: 'waiting for other clients',
+        waiting_for_work: 'will release after active work finishes',
+        deferred: 'will finish after your requests and jobs finish',
+        unsupported: 'service uses its normal idle behavior',
+        unavailable: 'service unreachable. Try again or let the idle timer release it',
+      };
+      const detail = services.map(({ service, state }) =>
+        `${service === 'sam' ? 'SAM' : 'InternVideo2'}: ${messages[state]}`).join(' · ');
+      ui.toast('GPU session', detail || 'This tab has no outstanding GPU session.',
+        services.some(s => s.state === 'unavailable') ? 'warn' : undefined);
+    } catch (err) {
+      ui.toast('Could not finish GPU session', err.message, 'err');
+    } finally {
+      this.finishingModels = false;
+      redraw();
+    }
   }
 
   renderTop() {
