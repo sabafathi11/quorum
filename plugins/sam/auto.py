@@ -12,23 +12,8 @@ and this file is only the three things Quorum has to add:
     2. turn its stdout into progress, and a cancel into a dead container
     3. import the CVAT XML it writes, as a `provenance="model"` mask layer
 
-**One filesystem, and this is the constraint that matters.** The job is an HTTP
-call to the service, but what it sends is a *path*: the service runs
-`main.py --video <path> --output <path>` and opens both itself. So Quorum and
-the service have to see the same files at the same names — which they do when
-they are on one host, and cannot when they are not.
-
-That makes the three sizes of SAM differ in where they can run, and it is worth
-being blunt about it because the failure is otherwise mystifying:
-
-    interactor   posts the frame as bytes        -> works against any endpoint
-    tracker      posts the frames as bytes       -> works against any endpoint
-    auto         posts a path, gets a path back  -> same machine only
-
-An earlier design had Quorum drive `docker run` and translate paths for the
-daemon; `hostpath()` and `path_map` were that translation. Both are gone. If
-this ever needs to run against a remote service, the thing to add is a transfer
-— the video up, the XML back — not a mapping table.
+Quorum sends local paths to its SAM service. In Replicate mode the local bridge
+uploads the source video and writes the returned XML to the requested path.
 
 **Never parallel.** The GPU is shared — with the interactor, and on that box
 with whatever else is using it. Streams run one after another, exactly as the
@@ -46,6 +31,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from quorum.model_backend import replicate_url
 from quorum.sdk import Cancelled
 
 # Like the interactive client, batch control is always sent to an internal SAM
@@ -140,7 +126,7 @@ def build_args(cats, params: dict, prompts: bool = True) -> list[str]:
 def _service(settings) -> str:
     """Where the SAM service is. The same address the interactor uses — there
     is one model and therefore one endpoint."""
-    url = (os.environ.get("SAM_URL") or "").strip()
+    url = (replicate_url("sam") or os.environ.get("SAM_URL") or "").strip()
     if not url and callable(settings):
         url = str(settings("url", "") or "").strip()
     if not url:
@@ -289,9 +275,7 @@ def run(ctx, plugin_dir: Path) -> dict:
             per_stream[st["key"]] = {"xml": str(xml), "reused": True}
             continue
 
-        # The service sees the videos and this data directory at the same paths
-        # Quorum does — they are bind-mounted alike — so a path is a path and
-        # there is no translation table any more.
+        # The local service and the Replicate bridge both see Quorum's paths.
         params = {"video": str(Path(src).resolve()), "output": str(xml),
                   "prompts": [p for p, _ in cats], "labels": [l for _, l in cats],
                   "flags": build_args(cats, ctx.params, prompts=False)}
@@ -307,7 +291,7 @@ def run(ctx, plugin_dir: Path) -> dict:
         except Exception as e:
             failed.append(f"{st['key']}: {type(e).__name__}: {e}")
             ctx.log(failed[-1])
-            if xml.exists():
+            if not replicate_url("sam") and xml.exists():
                 xml.replace(xml.with_suffix(".xml.PARTIAL"))
             continue
         mins = (time.time() - t0) / 60.0

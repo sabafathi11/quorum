@@ -105,7 +105,9 @@ def endpoint(plugin_or_ctx) -> "client.Sam":
             return settings(key, default)
         return (settings or {}).get(key, default)
 
-    url = os.environ.get("SAM_URL") or ""
+    from quorum.model_backend import replicate_url
+
+    url = replicate_url("sam") or os.environ.get("SAM_URL") or ""
     if not url:
         url = setting("url", "") or DEFAULT_URL
     # How long the readiness probe waits. The default suits a service on the

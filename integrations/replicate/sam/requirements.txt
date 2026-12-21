@@ -1,0 +1,19 @@
+torch==2.10.0
+torchvision==0.25.0
+numpy==1.26.4
+pillow==12.2.0
+opencv-python-headless==4.11.0.86
+safetensors==0.8.0
+timm==1.0.27
+tqdm
+ftfy==6.1.1
+regex
+iopath==0.1.10
+huggingface-hub==1.22.0
+einops==0.8.2
+scipy==1.17.1
+scikit-image==0.26.0
+pycocotools==2.0.11
+psutil==7.2.2
+# The SAM source imports pkg_resources.
+setuptools==69.5.1

@@ -352,7 +352,7 @@ class ModelHandler:
     # -------------------------------------------------------------------
     # Tracker: Batch processing for SAM 3.1 Multiplex
     # -------------------------------------------------------------------
-    def handle_track_batch(self, images, shapes, states):
+    def handle_track_batch(self, images, shapes, states, *, persist_states=True):
         import tempfile
         import shutil
         import os
@@ -360,7 +360,8 @@ class ModelHandler:
         import json
 
         # Ensure tmp dir exists
-        os.makedirs("/tmp/sam3_shapes", exist_ok=True)
+        if persist_states:
+            os.makedirs("/tmp/sam3_shapes", exist_ok=True)
 
         inference_state = self.video_predictor.init_state(
             video_height=images[0].height,
@@ -381,7 +382,7 @@ class ModelHandler:
         obj_ids = []
         for i, (shape, state_str) in enumerate(zip(shapes, states)):
             current_shape = shape
-            if current_shape is None and state_str is not None:
+            if persist_states and current_shape is None and state_str is not None:
                 # Try to load shape from state file
                 try:
                     with open(f"/tmp/sam3_shapes/{state_str}.json", "r") as f:
@@ -426,7 +427,7 @@ class ModelHandler:
         # Generate states for the next batch
         new_states = []
         for m in final_masks:
-            if m is not None:
+            if persist_states and m is not None:
                 state_id = str(uuid.uuid4())
                 shape_dict = {"type": "mask", "points": mask_to_rle(m)}
                 with open(f"/tmp/sam3_shapes/{state_id}.json", "w") as f:

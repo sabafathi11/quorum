@@ -1,0 +1,8 @@
+build:
+  gpu: true
+  cuda: "12.8"
+  python_version: "3.12"
+  system_packages:
+    - "build-essential"
+  python_requirements: "requirements.txt"
+run: "predict.py:Runner"

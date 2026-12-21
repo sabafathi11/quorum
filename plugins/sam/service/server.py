@@ -546,6 +546,27 @@ def _run_job(job: Job):
 
 
 # ---------------------------------------------------------------------- http
+def predict_masks(data, *, persist_states=True):
+    """Run point interaction or mask propagation using Quorum's SAM protocol."""
+    if "shapes" in data:
+        shapes = data["shapes"]
+        states = data.get("states") or []
+        encoded = data["images"] if "images" in data else [data["image"]]
+        images = [Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB") for b64 in encoded]
+        st = [states[i] if i < len(states) else None for i in range(len(shapes))]
+        with gpu():
+            out, new_states = HANDLER.handle_track_batch(images, shapes, st, persist_states=persist_states)
+        if len(images) == 1:
+            out = [s[0] for s in out]
+        return {"shapes": out, "states": new_states}
+
+    image = Image.open(io.BytesIO(base64.b64decode(data["image"])))
+    with gpu():
+        rle = HANDLER.handle_interact(image, data.get("pos_points", []),
+                                      data.get("neg_points", []), data.get("obj_bbox"))
+    return {"shapes": [{"points": rle, "type": "mask"}] if rle else []}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -618,29 +639,7 @@ class Handler(BaseHTTPRequestHandler):
         if not data:
             return self._send({"error": "empty request"}, 400)
 
-        if "shapes" in data:
-            shapes = data.get("shapes")
-            states = data.get("states") or []
-            images = []
-            if "images" in data:
-                for b64 in data["images"]:
-                    images.append(Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB"))
-            else:
-                images.append(Image.open(io.BytesIO(base64.b64decode(data["image"]))).convert("RGB"))
-            st = [states[i] if i < len(states) else None for i in range(len(shapes))]
-            with gpu():
-                out, new_states = HANDLER.handle_track_batch(images, shapes, st)
-            if len(images) == 1:
-                out = [s[0] for s in out]
-            return self._send({"shapes": out, "states": new_states})
-
-        image = Image.open(io.BytesIO(base64.b64decode(data["image"])))
-        with gpu():
-            rle = HANDLER.handle_interact(image, data.get("pos_points", []),
-                                          data.get("neg_points", []), data.get("obj_bbox"))
-        if not rle:
-            return self._send({"shapes": []})
-        return self._send({"shapes": [{"points": rle, "type": "mask"}]})
+        return self._send(predict_masks(data))
 
 
 if __name__ == "__main__":

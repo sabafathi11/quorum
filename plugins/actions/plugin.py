@@ -42,9 +42,11 @@ def capture(host, cid):
 
 
 def settings(host, cid):
+    from quorum.model_backend import replicate_url
+
     value, version = host.ctx("actions").doc_get(cid, "settings", {})
     s = host.plugins["actions"].settings
-    return {"url": (value or {}).get("url") or os.environ.get("INTERNVIDEO_URL") or s.get("url", ""),
+    return {"url": replicate_url("internvideo") or (value or {}).get("url") or os.environ.get("INTERNVIDEO_URL") or s.get("url", ""),
             "prompts": (value or {}).get("prompts") or schema.PROMPTS, "version": version}
 
 
