@@ -1,4 +1,4 @@
-"""Loopback-only bridge from Quorum's model protocols to Replicate deployments."""
+"""Loopback-only bridge from Quorum's model protocols to Replicate models and deployments."""
 import argparse
 import base64
 import gzip
@@ -74,9 +74,14 @@ def prediction(deployment, token, body, timeout, *, kind="internvideo", video=No
         inputs["video"] = upload(video.read_bytes(), "source.mp4", "video/mp4")
     elif video:
         inputs["video"] = video
-    payload = json.dumps({"input": inputs}).encode()
+    if "/" in deployment and ":" not in deployment:
+        path, req_body = f"/deployments/{deployment}/predictions", {"input": inputs}
+    else:
+        version = deployment.split(":", 1)[1] if ":" in deployment else deployment
+        path, req_body = "/predictions", {"version": version, "input": inputs}
+    payload = json.dumps(req_body).encode()
     remaining = max(5, math.ceil(deadline - time.monotonic()))
-    result = request(f"/deployments/{deployment}/predictions", payload,
+    result = request(path, payload,
                      headers={"Cancel-After": f"{remaining}s"})
     while result.get("status") in ("starting", "processing"):
         # Construct the URL ourselves rather than forwarding credentials to a URL
@@ -165,9 +170,11 @@ def main():
     if not math.isfinite(args.timeout) or args.timeout < 5:
         p.error("--timeout must be at least 5 seconds")
     token = os.environ.get("REPLICATE_API_TOKEN", "")
-    deployment = os.environ.get("REPLICATE_" + args.kind.upper() + "_DEPLOYMENT", "")
-    if not token or not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+", deployment):
-        p.error("set REPLICATE_API_TOKEN and REPLICATE_" + args.kind.upper() + "_DEPLOYMENT=owner/deployment")
+    prefix = "REPLICATE_" + args.kind.upper()
+    deployment = os.environ.get(prefix + "_VERSION") or os.environ.get(prefix + "_DEPLOYMENT", "")
+    valid = re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+(?::[a-fA-F0-9]{64})?|[a-fA-F0-9]{64}", deployment)
+    if not token or not valid:
+        p.error(f"set REPLICATE_API_TOKEN and {prefix}_VERSION=<version_id> (or {prefix}_DEPLOYMENT=owner/deployment)")
     data_dir = Path(os.environ.get("REPLICATE_SAM_DATA_DIR") or Path(__file__).resolve().parents[2] / "data").resolve()
     media_root = Path(os.environ.get("REPLICATE_SAM_MEDIA_ROOT") or data_dir).resolve()
     jobs = {}
