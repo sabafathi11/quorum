@@ -1,0 +1,18 @@
+{
+  "session": "20260603_141918",
+  "camera": 3,
+  "category": "calibration",
+  "source": "cam3_20260603_141918.mp4",
+  "md5": "c146e97b0eb334a0d57871a1292d772d",
+  "manifest": "13fb598319cecff7b33503e6e36a603c.dir",
+  "video_frames": 1500,
+  "fps": 24.99791684026331,
+  "width": 1920,
+  "height": 1080,
+  "prompt": "headwear",
+  "confidence_threshold": 0.5,
+  "frame_stride": 1,
+  "mask_encoding": "COCO compressed RLE, counts ASCII; size [height,width]",
+  "coordinates": "xyxy pixel coordinates",
+  "tracking": "independent detections per frame; no cross-frame identity"
+}

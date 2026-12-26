@@ -1,0 +1,22 @@
+{
+  "session": "20260811_033622",
+  "camera": 1,
+  "category": "archived replay",
+  "source": "current_repo/deepstream/output/home_30s/cam1_20260811_033622.mp4",
+  "md5": "a27aaf86b0d4071ebc60e501735dbd95",
+  "manifest": "d847edc5744c887b26702e87f8578789.dir",
+  "video_frames": 2249,
+  "fps": 24.988888888888887,
+  "width": 1920,
+  "height": 1080,
+  "prompts": [
+    "phone",
+    "gloves"
+  ],
+  "prompt_inference": "separate SAM predictions sharing image features",
+  "confidence_threshold": 0.5,
+  "frame_stride": 1,
+  "mask_encoding": "COCO compressed RLE, counts ASCII; size [height,width]",
+  "coordinates": "xyxy pixel coordinates",
+  "tracking": "independent detections per frame; no cross-frame identity"
+}

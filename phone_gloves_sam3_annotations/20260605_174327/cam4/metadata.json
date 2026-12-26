@@ -1,0 +1,22 @@
+{
+  "session": "20260605_174327",
+  "camera": 4,
+  "category": "tracking",
+  "source": "cam4_20260605_174327.mp4",
+  "md5": "f26dfafd1abf3f40cf1bd6415a00e442",
+  "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir",
+  "video_frames": 2998,
+  "fps": 5.0,
+  "width": 1920,
+  "height": 1080,
+  "prompts": [
+    "phone",
+    "gloves"
+  ],
+  "prompt_inference": "separate SAM predictions sharing image features",
+  "confidence_threshold": 0.5,
+  "frame_stride": 1,
+  "mask_encoding": "COCO compressed RLE, counts ASCII; size [height,width]",
+  "coordinates": "xyxy pixel coordinates",
+  "tracking": "independent detections per frame; no cross-frame identity"
+}

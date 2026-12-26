@@ -1,0 +1,120 @@
+{
+  "chunks_scanned": 192,
+  "frames_scanned": 56134,
+  "frames_with_detections": 21506,
+  "cutoff_score": 0.50390625,
+  "ties_at_cutoff": 526,
+  "selection": "Lowest per-frame detection score; ties spread across cameras and time.",
+  "items": [
+    {
+      "rank": 1,
+      "file": "01_20260604_045509_cam1_frame000201.jpg",
+      "session": "20260604_045509",
+      "camera": 1,
+      "frame": 201,
+      "time_seconds": 40.2,
+      "lowest_confidence": 0.50390625,
+      "detections": 4,
+      "source_chunk": "headwear_sam3_annotations/20260604_045509/cam1"
+    },
+    {
+      "rank": 2,
+      "file": "02_20260604_045509_cam2_frame000036.jpg",
+      "session": "20260604_045509",
+      "camera": 2,
+      "frame": 36,
+      "time_seconds": 7.2,
+      "lowest_confidence": 0.50390625,
+      "detections": 5,
+      "source_chunk": "headwear_sam3_annotations/20260604_045509/cam2"
+    },
+    {
+      "rank": 3,
+      "file": "03_20260604_045509_cam3_frame000012.jpg",
+      "session": "20260604_045509",
+      "camera": 3,
+      "frame": 12,
+      "time_seconds": 2.4,
+      "lowest_confidence": 0.50390625,
+      "detections": 4,
+      "source_chunk": "headwear_sam3_annotations/20260604_045509/cam3"
+    },
+    {
+      "rank": 4,
+      "file": "04_20260604_045509_cam4_frame000041.jpg",
+      "session": "20260604_045509",
+      "camera": 4,
+      "frame": 41,
+      "time_seconds": 8.2,
+      "lowest_confidence": 0.50390625,
+      "detections": 6,
+      "source_chunk": "headwear_sam3_annotations/20260604_045509/cam4"
+    },
+    {
+      "rank": 5,
+      "file": "05_20260604_045509_cam5_frame000024.jpg",
+      "session": "20260604_045509",
+      "camera": 5,
+      "frame": 24,
+      "time_seconds": 4.8,
+      "lowest_confidence": 0.50390625,
+      "detections": 4,
+      "source_chunk": "headwear_sam3_annotations/20260604_045509/cam5"
+    },
+    {
+      "rank": 6,
+      "file": "06_20260604_045509_cam6_frame000392.jpg",
+      "session": "20260604_045509",
+      "camera": 6,
+      "frame": 392,
+      "time_seconds": 78.4,
+      "lowest_confidence": 0.50390625,
+      "detections": 3,
+      "source_chunk": "headwear_sam3_annotations/20260604_045509/cam6"
+    },
+    {
+      "rank": 7,
+      "file": "07_20260605_174327_cam1_frame000030.jpg",
+      "session": "20260605_174327",
+      "camera": 1,
+      "frame": 30,
+      "time_seconds": 1.5,
+      "lowest_confidence": 0.50390625,
+      "detections": 3,
+      "source_chunk": "headwear_sam3_annotations/20260605_174327/cam1"
+    },
+    {
+      "rank": 8,
+      "file": "08_20260605_174327_cam2_frame000023.jpg",
+      "session": "20260605_174327",
+      "camera": 2,
+      "frame": 23,
+      "time_seconds": 4.6,
+      "lowest_confidence": 0.50390625,
+      "detections": 6,
+      "source_chunk": "headwear_sam3_annotations/20260605_174327/cam2"
+    },
+    {
+      "rank": 9,
+      "file": "09_20260605_174327_cam3_frame000004.jpg",
+      "session": "20260605_174327",
+      "camera": 3,
+      "frame": 4,
+      "time_seconds": 0.8,
+      "lowest_confidence": 0.50390625,
+      "detections": 6,
+      "source_chunk": "headwear_sam3_annotations/20260605_174327/cam3"
+    },
+    {
+      "rank": 10,
+      "file": "10_20260605_174327_cam4_frame000025.jpg",
+      "session": "20260605_174327",
+      "camera": 4,
+      "frame": 25,
+      "time_seconds": 5.0,
+      "lowest_confidence": 0.50390625,
+      "detections": 6,
+      "source_chunk": "headwear_sam3_annotations/20260605_174327/cam4"
+    }
+  ]
+}

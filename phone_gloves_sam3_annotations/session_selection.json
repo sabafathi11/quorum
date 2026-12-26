@@ -1,0 +1,38 @@
+{
+  "20260603_141918": {
+    "headwear_detected": false,
+    "cameras": 7
+  },
+  "20260604_045509": {
+    "headwear_detected": true,
+    "cameras": 6
+  },
+  "20260605_141918": {
+    "headwear_detected": false,
+    "cameras": 7
+  },
+  "20260605_144543": {
+    "headwear_detected": false,
+    "cameras": 7
+  },
+  "20260605_174327": {
+    "headwear_detected": true,
+    "cameras": 6
+  },
+  "20260609_010557": {
+    "headwear_detected": true,
+    "cameras": 6
+  },
+  "20260612_212745": {
+    "headwear_detected": true,
+    "cameras": 6
+  },
+  "20260617_164534": {
+    "headwear_detected": true,
+    "cameras": 6
+  },
+  "20260811_033622": {
+    "headwear_detected": true,
+    "cameras": 5
+  }
+}

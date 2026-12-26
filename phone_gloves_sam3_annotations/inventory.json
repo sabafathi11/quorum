@@ -1,0 +1,282 @@
+[
+  {
+    "session": "20260604_045509",
+    "camera": 1,
+    "category": "tracking",
+    "source": "cam1_20260604_045509.mp4",
+    "md5": "8f77fc51bf4a7c031b56760b02e29c08",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260604_045509",
+    "camera": 2,
+    "category": "tracking",
+    "source": "cam2_20260604_045509.mp4",
+    "md5": "ea05558d866a5535cb0a419efcb60256",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260604_045509",
+    "camera": 3,
+    "category": "tracking",
+    "source": "cam3_20260604_045509.mp4",
+    "md5": "a77c88e3595a8bccd6502858a827ccbd",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260604_045509",
+    "camera": 4,
+    "category": "tracking",
+    "source": "cam4_20260604_045509.mp4",
+    "md5": "8eb288912b2da1bac07cc3a154eac3f8",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260604_045509",
+    "camera": 5,
+    "category": "tracking",
+    "source": "cam5_20260604_045509.mp4",
+    "md5": "01a41ec7aa651019c31d8eefed8ca904",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260604_045509",
+    "camera": 6,
+    "category": "tracking",
+    "source": "cam6_20260604_045509.mp4",
+    "md5": "5258d78bb576f296c378cff8db21bfd8",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260605_174327",
+    "camera": 1,
+    "category": "tracking",
+    "source": "cam1_20260605_174327.mp4",
+    "md5": "c0db1c9f6fdde9d9cc78bfd00f61f31a",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260605_174327",
+    "camera": 2,
+    "category": "tracking",
+    "source": "cam2_20260605_174327.mp4",
+    "md5": "397119b667e78c743bc90e156c62f2c3",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260605_174327",
+    "camera": 3,
+    "category": "tracking",
+    "source": "cam3_20260605_174327.mp4",
+    "md5": "90561a5900fe3439df328a1344862886",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260605_174327",
+    "camera": 4,
+    "category": "tracking",
+    "source": "cam4_20260605_174327.mp4",
+    "md5": "f26dfafd1abf3f40cf1bd6415a00e442",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260605_174327",
+    "camera": 5,
+    "category": "tracking",
+    "source": "cam5_20260605_174327.mp4",
+    "md5": "b207bb57a81f45df9d482163371684e4",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260605_174327",
+    "camera": 6,
+    "category": "tracking",
+    "source": "cam6_20260605_174327.mp4",
+    "md5": "9011f65d0989daa9cd2a2c36d584fe2b",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260609_010557",
+    "camera": 1,
+    "category": "tracking",
+    "source": "cam1_20260609_010557.mp4",
+    "md5": "77d781d8bd45b94244158b6b7c8f299c",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260609_010557",
+    "camera": 2,
+    "category": "tracking",
+    "source": "cam2_20260609_010557.mp4",
+    "md5": "c3d693b60716ca0dee47e597db3c6b40",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260609_010557",
+    "camera": 3,
+    "category": "tracking",
+    "source": "cam3_20260609_010557.mp4",
+    "md5": "5d3ae3d324ff4476a6d844324bda7fb8",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260609_010557",
+    "camera": 4,
+    "category": "tracking",
+    "source": "cam4_20260609_010557.mp4",
+    "md5": "99c61eaefca3c658e13c2e53eaac19a3",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260609_010557",
+    "camera": 5,
+    "category": "tracking",
+    "source": "cam5_20260609_010557.mp4",
+    "md5": "8dd09a017fee03aaa30f4042f2b595b9",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260609_010557",
+    "camera": 6,
+    "category": "tracking",
+    "source": "cam6_20260609_010557.mp4",
+    "md5": "a2dd17d77ec2f78715816f4c849e5e60",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260612_212745",
+    "camera": 1,
+    "category": "tracking",
+    "source": "cam1_20260612_212745.mp4",
+    "md5": "1fa98810c41c5a3dd87aba0f0df61911",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260612_212745",
+    "camera": 2,
+    "category": "tracking",
+    "source": "cam2_20260612_212745.mp4",
+    "md5": "7aaaa381975f8182e865725e1e63aa45",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260612_212745",
+    "camera": 3,
+    "category": "tracking",
+    "source": "cam3_20260612_212745.mp4",
+    "md5": "16a47570e74a056c3e59839416c6f23e",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260612_212745",
+    "camera": 4,
+    "category": "tracking",
+    "source": "cam4_20260612_212745.mp4",
+    "md5": "531da49ff2fc58d40c247bd5fc53e1fa",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260612_212745",
+    "camera": 5,
+    "category": "tracking",
+    "source": "cam5_20260612_212745.mp4",
+    "md5": "d155b5b13b10050a58d20865b6054d93",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260612_212745",
+    "camera": 6,
+    "category": "tracking",
+    "source": "cam6_20260612_212745.mp4",
+    "md5": "e351398d9a2e608b4aa0d26596957608",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260617_164534",
+    "camera": 1,
+    "category": "tracking",
+    "source": "cam1_20260617_164534.mp4",
+    "md5": "c529415bb6330c211f65e3f7991f3656",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260617_164534",
+    "camera": 2,
+    "category": "tracking",
+    "source": "cam2_20260617_164534.mp4",
+    "md5": "18a0a4498e3fed463d201c428ad33f9d",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260617_164534",
+    "camera": 3,
+    "category": "tracking",
+    "source": "cam3_20260617_164534.mp4",
+    "md5": "ed7e7d02c90674e1d3ea1d351c1df780",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260617_164534",
+    "camera": 4,
+    "category": "tracking",
+    "source": "cam4_20260617_164534.mp4",
+    "md5": "e65a3d297181415cd6fddebb0855dd81",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260617_164534",
+    "camera": 5,
+    "category": "tracking",
+    "source": "cam5_20260617_164534.mp4",
+    "md5": "3601be690ab65b3925dcb56cb084afab",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260617_164534",
+    "camera": 6,
+    "category": "tracking",
+    "source": "cam6_20260617_164534.mp4",
+    "md5": "4b005234b846adb234fad1fefc6afbd5",
+    "manifest": "07d74ba8d2fd3410856b58f6e2c2634b.dir"
+  },
+  {
+    "session": "20260811_033622",
+    "camera": 1,
+    "category": "archived replay",
+    "source": "current_repo/deepstream/output/home_30s/cam1_20260811_033622.mp4",
+    "md5": "a27aaf86b0d4071ebc60e501735dbd95",
+    "manifest": "d847edc5744c887b26702e87f8578789.dir"
+  },
+  {
+    "session": "20260811_033622",
+    "camera": 2,
+    "category": "archived replay",
+    "source": "current_repo/deepstream/output/home_30s/cam2_20260811_033622.mp4",
+    "md5": "04b429e6a8f74d1cda371456b3cbe642",
+    "manifest": "d847edc5744c887b26702e87f8578789.dir"
+  },
+  {
+    "session": "20260811_033622",
+    "camera": 3,
+    "category": "archived replay",
+    "source": "current_repo/deepstream/output/home_30s/cam3_20260811_033622.mp4",
+    "md5": "8d453898b1280f7bac53442d6cafae94",
+    "manifest": "d847edc5744c887b26702e87f8578789.dir"
+  },
+  {
+    "session": "20260811_033622",
+    "camera": 5,
+    "category": "archived replay",
+    "source": "current_repo/deepstream/output/home_30s/cam5_20260811_033622.mp4",
+    "md5": "b50bb2a2b499bb8b2150e3acbfd77919",
+    "manifest": "d847edc5744c887b26702e87f8578789.dir"
+  },
+  {
+    "session": "20260811_033622",
+    "camera": 6,
+    "category": "archived replay",
+    "source": "current_repo/deepstream/output/home_30s/cam6_20260811_033622.mp4",
+    "md5": "43ea4bcc5ac6c30d21ab5a6d651f7696",
+    "manifest": "d847edc5744c887b26702e87f8578789.dir"
+  }
+]

@@ -1,0 +1,18 @@
+{
+  "session": "20260811_033622",
+  "camera": 2,
+  "category": "archived replay",
+  "source": "current_repo/deepstream/output/home_30s/cam2_20260811_033622.mp4",
+  "md5": "04b429e6a8f74d1cda371456b3cbe642",
+  "manifest": "d847edc5744c887b26702e87f8578789.dir",
+  "video_frames": 2250,
+  "fps": 24.992502249325202,
+  "width": 1920,
+  "height": 1080,
+  "prompt": "headwear",
+  "confidence_threshold": 0.5,
+  "frame_stride": 1,
+  "mask_encoding": "COCO compressed RLE, counts ASCII; size [height,width]",
+  "coordinates": "xyxy pixel coordinates",
+  "tracking": "independent detections per frame; no cross-frame identity"
+}
