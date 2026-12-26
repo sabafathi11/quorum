@@ -1,0 +1,7 @@
+# CCTV frames, model weights and run outputs stay out of git
+cache/
+runs/
+third_party/
+__pycache__/
+*.jpg
+*.safetensors
