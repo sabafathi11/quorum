@@ -30,6 +30,20 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(open_url.call_args_list[1].args[0].full_url, "https://api.replicate.com/v1/predictions/pred_1")
 
     @patch("bridge.urllib.request.urlopen")
+    def test_create_prediction_for_pinned_model_version(self, open_url):
+        output = {"scores": {"walk": 0.5}}
+        open_url.return_value = Response({"status": "succeeded", "output": output})
+        version = "owner/model:" + "a" * 64
+        body = {"images": ["abc"]}
+        self.assertEqual(bridge.prediction(version, "secret", body, 30), output)
+        create = open_url.call_args.args[0]
+        self.assertEqual(create.full_url, bridge.API + "/predictions")
+        self.assertEqual(json.loads(create.data), {
+            "version": version,
+            "input": {"payload": json.dumps(body, separators=(",", ":"))},
+        })
+
+    @patch("bridge.urllib.request.urlopen")
     def test_rejects_failed_prediction(self, open_url):
         open_url.return_value = Response({"status": "failed", "error": "out of memory"})
         with self.assertRaisesRegex(ValueError, "out of memory"):

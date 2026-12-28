@@ -2,8 +2,8 @@
 
 Quorum uses the local services by default. Set `QUORUM_MODEL_BACKEND=replicate`
 to send SAM point prompts, tracking, whole-video auto-annotation, and
-InternVideo2 inference to your private Replicate deployments. The local
-bridges translate requests and transfer files. They listen on loopback.
+InternVideo2 inference to your Replicate deployments or published model versions.
+The local bridges translate requests and transfer files. They listen on loopback.
 
 Whole-video SAM uploads the original source and saves the returned CVAT XML
 and freeze report in Quorum's data directory. The existing auto-annotation
@@ -62,6 +62,11 @@ export REPLICATE_INTERNVIDEO_DEPLOYMENT='YOUR_OWNER/YOUR_INTERNVIDEO_DEPLOYMENT'
 python3 integrations/replicate/bridge.py internvideo
 ```
 
+To run a published model version directly, set
+`REPLICATE_SAM_MODEL_VERSION` or `REPLICATE_INTERNVIDEO_MODEL_VERSION`
+to `owner/model:version_id` in place of that bridge's deployment variable.
+Use the full 64-character version ID.
+
 Choose the backend in the environment of your Quorum process before starting it.
 
 ```sh
@@ -90,5 +95,5 @@ Set a bucket lifecycle expiration for objects under that prefix. The bridge
 uses the normal AWS credential chain. [Replicate file inputs](https://replicate.com/docs/topics/predictions/input-files)
 
 Bridge startup checks its configuration. A successful prediction verifies
-that the Replicate token and deployment work. The bridge's `--timeout`
-controls how long it waits for Replicate.
+that the Replicate token and selected deployment or model version work.
+The bridge's `--timeout` controls how long it waits for Replicate.

@@ -1,4 +1,4 @@
-"""Loopback-only bridge from Quorum's model protocols to Replicate deployments."""
+"""Loopback-only bridge from Quorum's model protocols to Replicate."""
 import argparse
 import base64
 import gzip
@@ -21,9 +21,11 @@ API = "https://api.replicate.com/v1"
 MODEL = "InternVideo2-Stage2-1B-224p-f4"
 SAM_MAX_BYTES = 99_000_000  # Leave room for multipart headers within the 100 MB upload limit.
 SAM_INLINE_BYTES = 180_000  # Base64 increases the size by about a third.
+DEPLOYMENT = r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+"
+MODEL_VERSION = DEPLOYMENT + r":[a-f0-9]{64}"
 
 
-def prediction(deployment, token, body, timeout, *, kind="internvideo", video=None, cancel=None):
+def prediction(target, token, body, timeout, *, kind="internvideo", video=None, cancel=None):
     deadline = time.monotonic() + timeout
     uploads = []
 
@@ -31,8 +33,11 @@ def prediction(deployment, token, body, timeout, *, kind="internvideo", video=No
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Replicate prediction timed out")
-        req = urllib.request.Request(API + path, data=data, method=method,
-                                     headers={"Content-Type": content_type, **(headers or {})})
+        req = urllib.request.Request(API + path, data=data, method=method, headers={
+            "Content-Type": content_type,
+            "User-Agent": "quorum-replicate-bridge/1.0",
+            **(headers or {}),
+        })
         req.add_unredirected_header("Authorization", "Bearer " + token)
         with urllib.request.urlopen(req, timeout=min(remaining, 65)) as response:
             if method == "DELETE":
@@ -74,9 +79,14 @@ def prediction(deployment, token, body, timeout, *, kind="internvideo", video=No
         inputs["video"] = upload(video.read_bytes(), "source.mp4", "video/mp4")
     elif video:
         inputs["video"] = video
-    payload = json.dumps({"input": inputs}).encode()
+    payload = {"input": inputs}
+    if ":" in target:
+        path = "/predictions"
+        payload["version"] = target
+    else:
+        path = f"/deployments/{target}/predictions"
     remaining = max(5, math.ceil(deadline - time.monotonic()))
-    result = request(f"/deployments/{deployment}/predictions", payload,
+    result = request(path, json.dumps(payload).encode(),
                      headers={"Cancel-After": f"{remaining}s"})
     while result.get("status") in ("starting", "processing"):
         # Construct the URL ourselves rather than forwarding credentials to a URL
@@ -120,7 +130,7 @@ def atomic_write(path, contents):
             temporary.unlink(missing_ok=True)
 
 
-def auto_job(job, deployment, token, video, output, params, timeout):
+def auto_job(job, target, token, video, output, params, timeout):
     cancel = job["cancel"]
     try:
         source = video
@@ -137,7 +147,7 @@ def auto_job(job, deployment, token, video, output, params, timeout):
         job["state"] = "running"
         if cancel.is_set():
             return
-        result = prediction(deployment, token, params, timeout, kind="sam", video=source, cancel=cancel)
+        result = prediction(target, token, params, timeout, kind="sam", video=source, cancel=cancel)
         if cancel.is_set():
             return
         xml = gzip.decompress(base64.b64decode(result["xml"], validate=True))
@@ -165,9 +175,18 @@ def main():
     if not math.isfinite(args.timeout) or args.timeout < 5:
         p.error("--timeout must be at least 5 seconds")
     token = os.environ.get("REPLICATE_API_TOKEN", "")
-    deployment = os.environ.get("REPLICATE_" + args.kind.upper() + "_DEPLOYMENT", "")
-    if not token or not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+", deployment):
-        p.error("set REPLICATE_API_TOKEN and REPLICATE_" + args.kind.upper() + "_DEPLOYMENT=owner/deployment")
+    prefix = "REPLICATE_" + args.kind.upper()
+    deployment = os.environ.get(prefix + "_DEPLOYMENT", "")
+    version = os.environ.get(prefix + "_MODEL_VERSION", "")
+    if not token:
+        p.error("set REPLICATE_API_TOKEN")
+    if deployment and version:
+        p.error(f"set either {prefix}_DEPLOYMENT or {prefix}_MODEL_VERSION")
+    if deployment and not re.fullmatch(DEPLOYMENT, deployment):
+        p.error(f"set {prefix}_DEPLOYMENT=owner/deployment")
+    if not deployment and not re.fullmatch(MODEL_VERSION, version):
+        p.error(f"set {prefix}_DEPLOYMENT=owner/deployment or {prefix}_MODEL_VERSION=owner/model:version_id")
+    target = deployment or version
     data_dir = Path(os.environ.get("REPLICATE_SAM_DATA_DIR") or Path(__file__).resolve().parents[2] / "data").resolve()
     media_root = Path(os.environ.get("REPLICATE_SAM_MEDIA_ROOT") or data_dir).resolve()
     jobs = {}
@@ -249,10 +268,10 @@ def main():
                             del jobs[old_id]
                     jobs[ident] = job
                 threading.Thread(target=auto_job, daemon=True,
-                                 args=(job, deployment, token, video, output, body, args.timeout)).start()
+                                 args=(job, target, token, video, output, body, args.timeout)).start()
                 return self.send(200, {"id": ident, "state": job["state"]})
             try:
-                self.send(200, prediction(deployment, token, body, args.timeout, kind=args.kind))
+                self.send(200, prediction(target, token, body, args.timeout, kind=args.kind))
             except urllib.error.HTTPError as exc:
                 with exc:
                     detail = exc.read(1000).decode(errors="replace")
