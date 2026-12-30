@@ -191,8 +191,12 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError, http.client.HTTPException):
                     pass
         if KIND == 'sam':
+            checkpoints = ['original']
+            if os.path.isfile(os.environ.get('SAM_PEOPLE_R8_CKPT', '')):
+                checkpoints.append('people_r8')
             return 200, {'ok': True, 'vram': vram_mib(), 'busy': False, 'loaded': False,
-                         'job': None, 'max_objects': int(os.environ.get('SAM_MAX_OBJECTS', '20'))}
+                         'job': None, 'max_objects': int(os.environ.get('SAM_MAX_OBJECTS', '20')),
+                         'checkpoints': checkpoints, 'loaded_checkpoint': None}
         return 200, {'ready': True, 'model': MODEL, 'error': '', 'loaded': False, 'frames_per_clip': 4}
 
     def do_GET(self):

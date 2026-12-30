@@ -87,6 +87,18 @@ you open the GPU server's Quorum directly in a browser instead, install neither
 Quorum nor the models on the Mac: visit `http://100.95.156.1:8600` over
 Tailscale and sign in with your Quorum token.
 
+On the 3090 host, the **SAM model** picker in the **SAM** workspace offers
+**Original SAM 3.1** and **Fine-tuned SAM 3.1 (People R8)** when the local service
+has both checkpoints. The original is the default. The selection applies to
+point previews, propagation, and auto-annotation. People R8 auto-annotation XML
+is stored under `data/sam_auto/<capture_id>/people_r8/`.
+
+The host launcher looks for
+`finetune_sam/runs/r8/sam3.1_multiplex_people_r8.safetensors` in the checkout.
+Set `SAM_PEOPLE_R8_CKPT` on the SAM service to use another path. With Docker
+Compose, place the checkpoint under the mounted `DATA` directory and set
+`SAM_PEOPLE_R8_CKPT` to its absolute path.
+
 ### On Windows
 
 The core is portable — sqlite, threads, stdlib paths — so the server itself

@@ -42,6 +42,10 @@ function bakePreview(payload, color) {
 }
 
 const PREVIEW = [86, 200, 255];        // the "not committed yet" colour
+const CHECKPOINT_LABELS = {
+  original: 'Original SAM 3.1',
+  people_r8: 'Fine-tuned SAM 3.1 (People R8)',
+};
 
 export default {
   id: 'sam',
@@ -57,6 +61,7 @@ export default {
       roi: null,             // what was cropped, so the panel can say so
       timing: null,
       busy: false,
+      checkpoint: 'original',
       useRoi: true,
       useBox: true,          // seed the model with the selected track's box
       label: 'person',       // what a track created from scratch is called
@@ -180,7 +185,7 @@ export default {
         const r = await ctx.call(`/${cap.id}/interact`, {
           method: 'POST', quiet: true,
           body: { stream: S.stream, frame: S.captureFrame, stream_frame: S.streamFrame,
-                  pos, neg, bbox, roi: S.useRoi },
+                  pos, neg, bbox, roi: S.useRoi, checkpoint: S.checkpoint },
         });
         if (request !== S.request) return;
         S.preview = r.payload;
@@ -321,7 +326,7 @@ export default {
         capture_id: cap.id, stream: t.stream, key: t.key, frame: from,
         count: ctx.store.get('samCount') || 60,
         stride: ctx.store.get('samStride') || 1,
-        backward, roi: S.useRoi,
+        backward, roi: S.useRoi, checkpoint: S.checkpoint,
       });
       app().watchJob(job, async (j) => {
         if (j.state === 'done') {
@@ -433,22 +438,24 @@ export default {
     const runAuto = async () => {
       const spec = { ...autoSpec() };
       delete spec.capture_id;                   // it is the capture you are in
+      delete spec.checkpoint;                   // the SAM workspace sets the checkpoint
+      const checkpoint = S.checkpoint;
       const f = ctx.ui.form(spec, S.autoDefaults);
       const go = await ctx.ui.modal({
         title: 'Auto-annotate from text prompts', ok: 'Start', wide: true,
         content: [
+          S.status?.checkpoints?.length > 1 || checkpoint !== 'original'
+            ? ctx.h('div', { class: 'hint' }, `Using ${CHECKPOINT_LABELS[checkpoint]}`) : null,
           ctx.h('div', { class: 'hint' },
-            'One SAM 3.1 session per prompt per window — so N prompts cost about N times the '
-            + 'GPU time, but the video is decoded and freeze-analysed once and every label '
-            + 'lands in one layer. It runs inside the same process that holds the model, so '
-            + 'clicking stays available — it just waits for the current window.'),
+            'Each prompt adds GPU time. All labels land in one layer. '
+            + 'The GPU processes one video at a time.'),
           f.el,
         ],
       });
       if (!go) return;
       S.autoDefaults = { ...f.values };
-      const { job } = await ctx.job('auto', { ...f.values, capture_id: capture().id });
-      ctx.toast('Auto-annotating', 'Progress is in this panel and in Jobs; Stop kills the container.');
+      const { job } = await ctx.job('auto', { ...f.values, capture_id: capture().id, checkpoint });
+      ctx.toast('Auto-annotating', 'Follow progress here or in Jobs.');
       app().watchJob(job, async (j) => {
         await loadRuns();
         if (j.state === 'done') { ctx.toast('Auto-annotate finished', j.message || ''); await ctx.reloadLayers(); }
@@ -461,6 +468,20 @@ export default {
       const h = ctx.h;
       const t = target();
       const st = S.status || {};
+      const checkpoints = st.checkpoints || [];
+      let modelPicker = null;
+      if (checkpoints.length > 1 || S.checkpoint !== 'original') {
+        const select = h('select', { id: 'sam-checkpoint', class: 'sel', onchange: (e) => {
+          S.checkpoint = e.target.value;
+          promptChanged();
+        } }, ...Object.entries(CHECKPOINT_LABELS).map(([name, label]) => {
+          const unavailable = name !== 'original' && !checkpoints.includes(name);
+          return h('option', { value: name, disabled: unavailable },
+            unavailable ? `${label} (unavailable)` : label);
+        }));
+        select.value = S.checkpoint;
+        modelPicker = h('div', { class: 'field' }, h('label', { for: select.id }, 'SAM model'), select);
+      }
       const live = (ctx.store.get('jobs') || [])
         .filter((j) => j.plugin === 'sam' && ['queued', 'running'].includes(j.state));
 
@@ -565,7 +586,7 @@ export default {
             h('span', { class: 'tag warn' }, `${(j.progress * 100).toFixed(0)}%`),
             h('button', { class: 'btn sm danger', onclick: async () => {
               await ctx.api.cancelJob(j.id);
-              ctx.toast('Stopping', 'The container is being killed; the job will say cancelled.');
+              ctx.toast('Stopping', 'Cancellation requested.');
             } }, 'Stop')),
           h('div', { class: 'bar' }, h('i', { style: { width: `${j.progress * 100}%` } })),
           h('div', { class: 'hint' }, j.message || '')))) : null,
@@ -573,6 +594,7 @@ export default {
           h('div', { class: 'hint', style: { margin: '8px 0 4px' } }, 'Produced'),
           h('div', { class: 'list' }, ...files.map((f) => h('div', { class: 'item' },
             h('span', { class: 'k grow mono' }, f.name),
+            f.checkpoint === 'people_r8' ? h('span', { class: 'tag' }, 'People R8') : null,
             f.partial ? h('span', { class: 'tag bad', title: 'a run that exited nonzero' }, 'partial') : null,
             h('span', { class: 'hint' }, `${(f.size / 1e6).toFixed(1)} MB`))))) : null,
         freezes.length ? h('div', {},
@@ -580,6 +602,7 @@ export default {
             'Discontinuities — no track identity is carried across one'),
           h('div', { class: 'list' }, ...freezes.map((f) => h('div', { class: 'item' },
             h('span', { class: 'k grow mono' }, f.stream),
+            f.checkpoint === 'people_r8' ? h('span', { class: 'tag' }, 'People R8') : null,
             h('span', { class: 'hint' },
               `${f.seconds_lost}s lost · ${f.dropped} holes · ${f.repeated} stalls · `
               + `${f.segments} segments`))))) : null,
@@ -588,7 +611,7 @@ export default {
           + 'touches masks you edited.'),
       ], { id: 'sam-auto' });
 
-      return h('div', {}, prompt, propagatePanel, autoPanel);
+      return h('div', {}, modelPicker, prompt, propagatePanel, autoPanel);
     });
   },
 };

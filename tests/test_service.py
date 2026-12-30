@@ -74,6 +74,7 @@ class Stub(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/health":
             return self._send({"ok": True, "busy": False, "job": None,
+                               "checkpoints": ["original", "people_r8"],
                                "vram": {"used": 7152, "total": 24564, "free": 17412}})
         if path.startswith("/auto/"):
             j = Stub.jobs.get(path[len("/auto/"):])
@@ -258,6 +259,18 @@ def test_a_second_run_reuses_the_xml_unless_you_force_it():
             out = SAMP.auto_annotate(c2)
             assert out["skipped"] == ["cam1"] and out["done"] == [], out
             assert len(Stub.jobs) == before, "a resume must not ask the model to run again"
+
+            c3 = _ctx(host, cid, jid="c", force=False, checkpoint="people_r8", import_result=False)
+            c3.progress = lambda f, m="": None
+            out = SAMP.auto_annotate(c3)
+            assert out["done"] == ["cam1"] and out["skipped"] == [], out
+            original, tuned = Stub.seen_requests
+            assert "checkpoint" not in original
+            assert tuned["checkpoint"] == "people_r8"
+            assert Path(tuned["output"]) == Path(original["output"]).parent / "people_r8" / "cam1.xml"
+
+            out = SAMP.auto_annotate(c3)
+            assert out["skipped"] == ["cam1"] and len(Stub.jobs) == before + 1, out
     finally:
         srv.shutdown(); srv.server_close()
 

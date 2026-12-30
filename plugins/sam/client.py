@@ -92,6 +92,7 @@ class Sam:
         self.url = (url or "").strip()
         self.timeout = float(timeout)
         self.model_work = None
+        self.checkpoint = "original"
         # Only the readiness probe uses this. It is short because a *down*
         # endpoint costs it on every check and a dead workspace should say so
         # quickly — but "short" is a LAN's opinion. A service reached across a
@@ -109,6 +110,8 @@ class Sam:
         headers = {"Content-Type": "application/json"}
         if self.model_work and payload:
             headers.update(self.model_work.headers(self.url))
+        if payload and self.checkpoint != "original":
+            payload = {**payload, "checkpoint": self.checkpoint}
         req = urllib.request.Request(self.url, data=json.dumps(payload).encode(), headers=headers)
         try:
             with _DIRECT.open(req, timeout=timeout or self.timeout) as r:
