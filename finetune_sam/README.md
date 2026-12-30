@@ -66,20 +66,16 @@ py eval_pipeline.py --pred /path/to/xml_folder
 
 ## 5. Deploy
 
-The exported file has the same keys as the original, which stays as it was. The
-service reads `SAM_CKPT`, but `plugins/sam/service/docker-compose.yml` does not
-pass it through, so add an override file next to it,
-`docker-compose.override.yml`:
+The 3090 host launcher looks for
+`runs/r8/sam3.1_multiplex_people_r8.safetensors` under `finetune_sam/`. Set
+`SAM_PEOPLE_R8_CKPT` on the SAM service to use a different path. For Docker
+Compose, place the checkpoint under the mounted `DATA` directory and set
+`SAM_PEOPLE_R8_CKPT` to its absolute path.
 
-```yaml
-services:
-  sam-service:
-    environment:
-      SAM_CKPT: ${DATA}/models/checkpoints/sam3.1_multiplex_people_r8.safetensors
-```
-
-`${DATA}` must be Quorum's data directory, which the service mounts at the same
-path. Delete the override to go back.
+In Quorum's **SAM** workspace, **SAM model** switches between Original SAM 3.1
+and Fine-tuned SAM 3.1 (People R8). The selection applies to previews, mask
+propagation, and auto-annotation. The original is the default. Auto-annotation
+stores People R8 XML in `data/sam_auto/<capture_id>/people_r8/`.
 
 ## Files
 

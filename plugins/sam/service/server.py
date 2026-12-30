@@ -23,8 +23,7 @@ So one full predictor serves everything, and this process is that predictor
 plus three ways to ask it something:
 
     POST /           the nuclio protocol, byte for byte — interactor and
-                     tracker. Quorum's client is unchanged, and so is CVAT's
-                     if it ever comes back.
+                     tracker, with optional checkpoint selection.
     POST /auto       a text-prompt annotation run over a whole video. Runs the
                      vendored `annotator/main.py` *in this process*, on this
                      predictor, so it costs session state and not a second
@@ -36,8 +35,8 @@ plus three ways to ask it something:
 **One thing at a time.** A lock serialises every GPU call. That is not a
 limitation this introduces — the nuclio function ran `numWorkers: 1` and the
 auto pipeline was never safe to run twice — it is the same constraint, now
-stated in one place. An interactor click during an auto run waits for the
-current window, which is seconds.
+stated in one place. An auto run holds the lock for the video, so the
+checkpoint stays fixed for the run.
 """
 import base64
 import io
@@ -56,6 +55,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 GPU = threading.Lock()          # one thing on the card at a time
 
 CKPT = os.environ.get("SAM_CKPT", "/opt/nuclio/sam/sam3.1_multiplex_fp16.safetensors")
+PEOPLE_R8_CKPT = os.environ.get("SAM_PEOPLE_R8_CKPT", "")
 MAX_OBJECTS = int(os.environ.get("SAM_MAX_OBJECTS", "20"))
 PORT = int(os.environ.get("SAM_PORT", "8080"))
 BIND = os.environ.get("SAM_LISTEN", "0.0.0.0")
@@ -112,12 +112,30 @@ torch.set_grad_enabled(False)
 import contextlib
 
 
+class CheckpointError(ValueError):
+    pass
+
+
+def checkpoints():
+    available = {"original": CKPT}
+    if os.path.isfile(PEOPLE_R8_CKPT):
+        available["people_r8"] = PEOPLE_R8_CKPT
+    return available
+
+
+def requested_checkpoint(data):
+    name = data.get("checkpoint", "original")
+    if not isinstance(name, str) or name not in checkpoints():
+        raise CheckpointError("requested SAM checkpoint is unavailable")
+    return name
+
+
 @contextlib.contextmanager
-def gpu():
+def gpu(checkpoint):
     global LAST_USED
     with GPU:
         try:
-            load_model()
+            load_model(checkpoint)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16), torch.no_grad():
                 yield
         finally:
@@ -140,6 +158,7 @@ def vram_mib():
 PREDICTOR = None
 TRACKER_MODEL = None
 HANDLER = None
+LOADED_CHECKPOINT = None
 LAST_USED = time.monotonic()
 IDLE_SECONDS = float(os.environ.get("SAM_IDLE_SECONDS", "600"))
 
@@ -334,11 +353,11 @@ class InteractiveModelWrapper:
         return self.model.device
 
 
-def build_handler():
+def build_handler(checkpoint_path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     h = ModelHandler.__new__(ModelHandler)          # deliberately not __init__
     h.device = device
-    h.checkpoint_path = CKPT
+    h.checkpoint_path = checkpoint_path
     h.video_predictor = TRACKER_MODEL
     h.video_predictor.device = device
     h.image_predictor = SAM3InteractiveImagePredictor(InteractiveModelWrapper(TRACKER_MODEL))
@@ -351,15 +370,20 @@ def build_handler():
     return h
 
 
-def load_model():
+def load_model(checkpoint="original"):
     """Called with GPU held so loading and unloading cannot race inference."""
-    global PREDICTOR, TRACKER_MODEL, HANDLER
-    if PREDICTOR is not None:
+    global PREDICTOR, TRACKER_MODEL, HANDLER, LOADED_CHECKPOINT
+    checkpoint_path = checkpoints().get(checkpoint)
+    if checkpoint_path is None:
+        raise CheckpointError("requested SAM checkpoint is unavailable")
+    if LOADED_CHECKPOINT == checkpoint:
         return
+    if PREDICTOR is not None:
+        unload_model()
     from sam3.model_builder import build_sam3_multiplex_video_predictor
     try:
         predictor = build_sam3_multiplex_video_predictor(
-            checkpoint_path=CKPT, use_fa3=False, max_num_objects=MAX_OBJECTS)
+            checkpoint_path=checkpoint_path, use_fa3=False, max_num_objects=MAX_OBJECTS)
         PREDICTOR = predictor
         TRACKER_MODEL = predictor.model.tracker.model
         for need in ("interactive_sam_prompt_encoder", "interactive_sam_mask_decoder"):
@@ -367,22 +391,23 @@ def load_model():
                 raise RuntimeError(f"predictor tracker has no {need}")
         print(f"[service] {attach_backbone()}", flush=True)
         print(f"[service] {nest_sam3_out()}", flush=True)
-        HANDLER = build_handler()
-        print("[service] predictor ready", flush=True)
+        HANDLER = build_handler(checkpoint_path)
+        LOADED_CHECKPOINT = checkpoint
+        print(f"[service] {checkpoint} predictor ready", flush=True)
     except BaseException:
-        PREDICTOR = TRACKER_MODEL = HANDLER = None
+        PREDICTOR = TRACKER_MODEL = HANDLER = LOADED_CHECKPOINT = None
         raise
 
 
 def unload_model():
-    global PREDICTOR, TRACKER_MODEL, HANDLER, _annotator_ready
+    global PREDICTOR, TRACKER_MODEL, HANDLER, LOADED_CHECKPOINT, _annotator_ready
     import gc
-    HANDLER = TRACKER_MODEL = PREDICTOR = None
+    HANDLER = TRACKER_MODEL = PREDICTOR = LOADED_CHECKPOINT = None
     _annotator_ready = False
     sys.modules.pop("annotator_main", None)
     gc.collect()
     torch.cuda.empty_cache()
-    print("[service] idle predictor unloaded", flush=True)
+    print("[service] predictor unloaded", flush=True)
 
 
 def idle_reaper():
@@ -515,11 +540,13 @@ def _run_job(job: Job):
     # "running" only once the card is actually ours. Saying it while queued
     # behind another job makes a waiting job look like a stalled one.
     job.state = "waiting" if GPU.locked() else "running"
-    old_argv, old_out, old_err = sys.argv, sys.stdout, sys.stderr
-    with gpu():
+    with gpu(requested_checkpoint(job.params)):
         mod = _load_annotator()
         job.state = "running"
         CURRENT["job"] = job
+        old_argv, old_out, old_err = sys.argv, sys.stdout, sys.stderr
+        torch_load, load_state_dict = torch.load, torch.nn.Module.load_state_dict
+        init_state = PREDICTOR.model.init_state
         sys.argv, sys.stdout, sys.stderr = argv, job, job
         try:
             mod.main()
@@ -535,6 +562,8 @@ def _run_job(job: Job):
             job.write(traceback.format_exc())
         finally:
             sys.argv, sys.stdout, sys.stderr = old_argv, old_out, old_err
+            torch.load, torch.nn.Module.load_state_dict = torch_load, load_state_dict
+            PREDICTOR.model.init_state = init_state
             CURRENT.pop("job", None)
             job.finished = time.time()
             try:
@@ -548,20 +577,21 @@ def _run_job(job: Job):
 # ---------------------------------------------------------------------- http
 def predict_masks(data, *, persist_states=True):
     """Run point interaction or mask propagation using Quorum's SAM protocol."""
+    checkpoint = requested_checkpoint(data)
     if "shapes" in data:
         shapes = data["shapes"]
         states = data.get("states") or []
         encoded = data["images"] if "images" in data else [data["image"]]
         images = [Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB") for b64 in encoded]
         st = [states[i] if i < len(states) else None for i in range(len(shapes))]
-        with gpu():
+        with gpu(checkpoint):
             out, new_states = HANDLER.handle_track_batch(images, shapes, st, persist_states=persist_states)
         if len(images) == 1:
             out = [s[0] for s in out]
         return {"shapes": out, "states": new_states}
 
     image = Image.open(io.BytesIO(base64.b64decode(data["image"])))
-    with gpu():
+    with gpu(checkpoint):
         rle = HANDLER.handle_interact(image, data.get("pos_points", []),
                                       data.get("neg_points", []), data.get("obj_bbox"))
     return {"shapes": [{"points": rle, "type": "mask"}] if rle else []}
@@ -592,7 +622,8 @@ class Handler(BaseHTTPRequestHandler):
             job = CURRENT.get("job")
             return self._send({"ok": True, "vram": vram_mib(),
                                "busy": GPU.locked(), "loaded": PREDICTOR is not None, "job": job.id if job else None,
-                               "max_objects": MAX_OBJECTS})
+                               "max_objects": MAX_OBJECTS, "checkpoints": list(checkpoints()),
+                               "loaded_checkpoint": LOADED_CHECKPOINT})
         if path.startswith("/auto/"):
             jid = path[len("/auto/"):].strip("/")
             job = JOBS.get(jid)
@@ -622,20 +653,22 @@ class Handler(BaseHTTPRequestHandler):
                 for need in ("video", "output", "prompts"):
                     if not body.get(need):
                         return self._send({"error": f"{need} is required"}, 400)
+                requested_checkpoint(body)
                 job = Job(body)
                 JOBS[job.id] = job
                 threading.Thread(target=run_job, args=(job,), daemon=True).start()
                 return self._send({"id": job.id, "state": job.state})
 
-            # Anything else is the nuclio protocol, unchanged.
+            # Anything else uses the nuclio mask protocol.
             return self._nuclio(self._body())
+        except CheckpointError as e:
+            self._send({"error": str(e)}, 400)
         except Exception as e:
             traceback.print_exc()
             self._send({"error": f"{type(e).__name__}: {e}"}, 500)
 
     def _nuclio(self, data):
-        """CVAT's `main:handler`, reproduced. Same request and response shapes,
-        so `plugins/sam/client.py` did not change when this replaced nuclio."""
+        """CVAT's mask protocol with an optional Quorum checkpoint field."""
         if not data:
             return self._send({"error": "empty request"}, 400)
 

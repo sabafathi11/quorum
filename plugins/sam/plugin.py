@@ -55,6 +55,7 @@ from fastapi import Body, Depends, HTTPException, Request
 
 from quorum import probe
 from quorum.api.deps import current_user
+from quorum.model_backend import replicate_url
 from quorum.model_sessions import request_session
 from quorum.sdk import Plugin, Tool
 
@@ -72,6 +73,9 @@ PLUGIN.tool(Tool(id="sam", title="SAM", icon="✦", order=25,
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_URL = "http://sam-service:8080/"
+CHECKPOINTS = ("original", "people_r8")
+CHECKPOINT_PARAM = {"type": "string", "default": "original", "label": "SAM checkpoint",
+                    "description": "Use original or people_r8 on a local SAM service."}
 
 
 # The three sibling modules are loaded by path rather than imported by name:
@@ -104,8 +108,6 @@ def endpoint(plugin_or_ctx) -> "client.Sam":
         if callable(settings):
             return settings(key, default)
         return (settings or {}).get(key, default)
-
-    from quorum.model_backend import replicate_url
 
     url = replicate_url("sam") or os.environ.get("SAM_URL") or ""
     if not url:
@@ -200,10 +202,10 @@ def _track_in_batches(ctx, sam, jpegs: list[bytes], seed: dict,
 # Both checks are memoised: readiness is answered on every capture open and
 # before every job submission, and neither a TCP connect nor `docker info`
 # belongs on that path several times a second.
-_CACHE: dict[str, tuple[float, object]] = {}
+_CACHE: dict[tuple[str, str], tuple[float, object]] = {}
 
 
-def _cached(key: str, ttl: float, fn):
+def _cached(key: tuple[str, str], ttl: float, fn):
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < ttl:
         return hit[1]
@@ -227,7 +229,7 @@ def ready(host, capture_id):
     """
     out = []
     sam = endpoint(host.plugins["sam"])
-    alive, why = _cached("alive", 20.0, lambda: sam.alive())
+    alive, why = _cached(("alive", sam.url), 20.0, sam.alive)
     if not alive:
         # One endpoint now gates everything, because there is one model behind
         # it: the interactor, the tracker and the auto-annotator all run in the
@@ -262,12 +264,10 @@ def status(request: Request, fresh: bool = False,
     host = request.app.state.host
     sam = endpoint(host.plugins["sam"])
     if fresh:
-        _CACHE.pop("alive", None)
-        _CACHE.pop("health", None)
-    alive, why = _cached("alive", 20.0, lambda: sam.alive())
-    health = _cached("health", 20.0, lambda: _service_health(sam.url)) if alive else {}
-    if isinstance(health, Exception):
-        health = {}
+        _CACHE.pop(("alive", sam.url), None)
+        _CACHE.pop(("health", sam.url), None)
+    alive, why = _cached(("alive", sam.url), 20.0, sam.alive)
+    health = _health(sam) if alive else {}
     return {
         "url": sam.url,
         "endpoint": {"ok": alive, "why": why},
@@ -277,6 +277,8 @@ def status(request: Request, fresh: bool = False,
         "busy": health.get("busy", False),
         "job": health.get("job"),
         "max_objects": health.get("max_objects"),
+        "checkpoints": [name for name in CHECKPOINTS if name in health.get("checkpoints", [])]
+                       if not replicate_url("sam") else [],
         "ffmpeg": probe.have_ffmpeg(),
     }
 
@@ -284,6 +286,27 @@ def status(request: Request, fresh: bool = False,
 def _service_health(url: str) -> dict:
     with client._DIRECT.open(url.rstrip("/") + "/health", timeout=5) as r:
         return json.loads(r.read().decode() or "{}")
+
+
+def _health(sam) -> dict:
+    health = _cached(("health", sam.url), 20.0, lambda: _service_health(sam.url))
+    return health if isinstance(health, dict) else {}
+
+
+def _checkpoint(params) -> str:
+    name = params.get("checkpoint", "original")
+    if name not in CHECKPOINTS:
+        raise ValueError("unknown SAM checkpoint (use original or people_r8)")
+    if name != "original" and replicate_url("sam"):
+        raise ValueError("People R8 requires a local SAM service")
+    return name
+
+
+def _select_checkpoint(sam, params):
+    name = _checkpoint(params)
+    if name != "original" and name not in _health(sam).get("checkpoints", []):
+        raise client.SamError("People R8 is unavailable on this SAM service")
+    sam.checkpoint = name
 
 
 # --------------------------------------------------------------- interactor
@@ -307,6 +330,14 @@ def interact_mask(host, capture_id, body, work):
     the cell, and a plugin that had to be told the zoom level would be wrong
     the moment somebody resized a window.
     """
+    sam = endpoint(host.plugins["sam"])
+    try:
+        _select_checkpoint(sam, body)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except client.SamError as e:
+        raise HTTPException(409, str(e)) from e
+    sam.model_work = work
     st = _stream(host.db, capture_id, str(body.get("stream", "")))
     src = _source(st)
     pos = [[float(p[0]), float(p[1])] for p in (body.get("pos") or [])]
@@ -337,8 +368,6 @@ def interact_mask(host, capture_id, body, work):
         raise HTTPException(409, str(e))
     t_cut = time.time()
     try:
-        sam = endpoint(host.plugins["sam"])
-        sam.model_work = work
         payload = sam.interact(
             jpeg,
             pos=[[p[0] - ox, p[1] - oy] for p in pos],
@@ -417,6 +446,7 @@ def _seed(host, capture_id: int, stream: str, key: str, stream_frame: int):
 @PLUGIN.job(
     "track", title="Propagate a mask forward",
     params={"capture_id": {"type": "capture", "required": True},
+            "checkpoint": CHECKPOINT_PARAM,
             "stream": {"type": "string", "required": True, "label": "Stream key"},
             "key": {"type": "string", "required": True, "label": "Track key"},
             "frame": {"type": "integer", "required": True,
@@ -447,6 +477,9 @@ def track(ctx):
     decision ("carry this forward"), and taking it back should be one keystroke.
     """
     host = ctx.host
+    sam = endpoint(ctx.plugin)
+    _select_checkpoint(sam, ctx.params)
+    sam.model_work = ctx.model_work
     cid = int(ctx.params["capture_id"])
     skey = str(ctx.params["stream"])
     key = str(ctx.params["key"])
@@ -482,8 +515,6 @@ def track(ctx):
     batch_frames = int(ctx.settings("track_batch_frames", 12) or 12)
     timeout = float(ctx.settings("track_timeout", 180) or 180)
     ctx.progress(0.35, f"tracking {len(want)} frames (batches of {max(2, batch_frames)})")
-    sam = endpoint(ctx.plugin)
-    sam.model_work = ctx.model_work
     got = _track_in_batches(ctx, sam, jpegs, seed, batch_frames, timeout)
     if len(got) != len(want):
         raise RuntimeError(
@@ -516,6 +547,7 @@ def track(ctx):
     "auto", title="Auto-annotate from text prompts",
     params={
         "capture_id": {"type": "capture", "required": True},
+        "checkpoint": CHECKPOINT_PARAM,
         "prompts": {"type": "string", "required": True, "label": "Text prompts",
                     "default": "person",
                     "description": "One per line, or comma separated. Singular nouns: text "
@@ -555,7 +587,7 @@ def track(ctx):
                 "the same model the interactor uses: one camera at a time, progress per "
                 "window, and cancel stops it at the next window.")
 def auto_annotate(ctx):
-    return auto.run(ctx, HERE)
+    return auto.run(ctx, checkpoint=_checkpoint(ctx.params))
 
 
 @PLUGIN.route.get("/{capture_id}/runs")
@@ -567,19 +599,21 @@ def runs(capture_id: int, request: Request, user: dict = Depends(current_user)):
     explains a camera which fragmented into 136 tracks.
     """
     host = request.app.state.host
-    d = host.cfg.data_dir / "sam_auto" / str(capture_id)
     files = []
-    if d.is_dir():
+    freezes = []
+    for checkpoint in CHECKPOINTS:
+        d = auto.output_dir(host.cfg.data_dir, capture_id, checkpoint)
         for f in sorted(d.glob("*.xml")):
             files.append({"stream": f.stem, "name": f.name, "size": f.stat().st_size,
-                          "modified": f.stat().st_mtime})
+                          "modified": f.stat().st_mtime, "checkpoint": checkpoint})
         for f in sorted(d.glob("*.xml.PARTIAL")):
             files.append({"stream": f.name.split(".")[0], "name": f.name,
-                          "size": f.stat().st_size, "modified": f.stat().st_mtime,
+                          "size": f.stat().st_size, "modified": f.stat().st_mtime, "checkpoint": checkpoint,
                           "partial": True})
+        freezes.extend({**f, "checkpoint": checkpoint} for f in auto.freeze_summary(d))
     jobs = [j for j in host.jobs.list(capture_id, 40) if j["plugin"] == "sam"]
-    return {"files": files, "freezes": auto.freeze_summary(d) if d.is_dir() else [],
-            "jobs": jobs, "dir": str(d)}
+    return {"files": files, "freezes": freezes, "jobs": jobs,
+            "dir": str(auto.output_dir(host.cfg.data_dir, capture_id, "original"))}
 
 
 @PLUGIN.cleanup

@@ -228,6 +228,11 @@ class _Fake(BaseHTTPRequestHandler):
     """Stands in for the nuclio function. Answers the two shapes it answers."""
     seen = []
 
+    def do_GET(self):
+        if self.path == "/health":
+            return self._send({"ok": True, "checkpoints": ["original", "people_r8"]})
+        self.send_error(404)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"] or 0)) or b"{}")
         _Fake.seen.append(body)
@@ -240,6 +245,9 @@ class _Fake(BaseHTTPRequestHandler):
                    "states": [None] * len(body["shapes"])}
         else:
             out = {"shapes": [one]}
+        self._send(out)
+
+    def _send(self, out):
         raw = json.dumps(out).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -276,6 +284,7 @@ def test_the_interactor_and_the_tracker_speak_the_protocol():
         assert sent["pos_points"] == [[3, 4]] and sent["neg_points"] == [[9, 9]]
         assert sent["obj_bbox"] == [1, 2, 3, 4]
         assert "image" in sent and "images" not in sent
+        assert "checkpoint" not in sent
 
         per_obj = sam.track([b"a", b"b", b"c"], [{"box": [0, 0, 2, 2], "rle": "0,4"}])
         assert len(per_obj) == 1 and len(per_obj[0]) == 3
@@ -511,12 +520,13 @@ def test_propagation_sends_small_overlapping_tracker_batches():
         try:
             out = SAMP.track(JobContext(host, host.plugins["sam"], "batched", {
                 "capture_id": cid, "stream": "cam1", "key": "7", "frame": 2,
-                "count": 7, "stride": 1}, cid, "tester"))
+                "count": 7, "stride": 1, "checkpoint": "people_r8"}, cid, "tester"))
         finally:
             SAMP.endpoint = real
             _stop(srv)
         calls = [body for body in _Fake.seen if "images" in body]
         assert [len(body["images"]) for body in calls] == [3, 3, 3, 2]
+        assert all(body["checkpoint"] == "people_r8" for body in calls)
         assert out["written"] == 7
 
 

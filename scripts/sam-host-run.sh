@@ -17,6 +17,7 @@ done
 
 export PYTHONPATH="$SAM_SOURCE${PYTHONPATH:+:$PYTHONPATH}"
 export SAM_CKPT
+export SAM_PEOPLE_R8_CKPT="${SAM_PEOPLE_R8_CKPT-$ROOT/finetune_sam/runs/r8/sam3.1_multiplex_people_r8.safetensors}"
 export SAM_ANNOTATOR="${SAM_ANNOTATOR:-$ROOT/plugins/sam/annotator}"
 export SAM_LISTEN="${SAM_LISTEN:-127.0.0.1}"
 export SAM_PORT="${SAM_PORT:-32950}"

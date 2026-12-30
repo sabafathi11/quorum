@@ -230,7 +230,12 @@ class Run:
 
 
 # ------------------------------------------------------------------- the job
-def run(ctx, plugin_dir: Path) -> dict:
+def output_dir(data_dir: Path, capture_id: int, checkpoint: str) -> Path:
+    by_capture = data_dir / "sam_auto" / str(capture_id)
+    return by_capture if checkpoint == "original" else by_capture / checkpoint
+
+
+def run(ctx, *, checkpoint: str) -> dict:
     """Auto-annotate one or more of a capture's streams. Sequentially.
 
     Sequential is not a policy this file enforces any more — the service holds
@@ -244,6 +249,8 @@ def run(ctx, plugin_dir: Path) -> dict:
     health = _get(f"{base}/health", timeout=20)
     if not health.get("ok"):
         raise NoService(f"the SAM service is not ready: {health}")
+    if checkpoint != "original" and checkpoint not in health.get("checkpoints", []):
+        raise NoService("People R8 is unavailable on this SAM service")
     ctx.log(f"service up, {health.get('vram', {}).get('free', '?')} MiB of GPU free")
 
     only = {s.strip() for s in str(ctx.params.get("streams") or "").split(",") if s.strip()}
@@ -253,7 +260,7 @@ def run(ctx, plugin_dir: Path) -> dict:
     if not streams:
         raise ValueError("no streams to annotate — check the stream keys you gave")
 
-    out_dir = ctx.cfg.data_dir / "sam_auto" / str(cid)
+    out_dir = output_dir(ctx.cfg.data_dir, cid, checkpoint)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     force = bool(ctx.params.get("force"))
@@ -279,6 +286,8 @@ def run(ctx, plugin_dir: Path) -> dict:
         params = {"video": str(Path(src).resolve()), "output": str(xml),
                   "prompts": [p for p, _ in cats], "labels": [l for _, l in cats],
                   "flags": build_args(cats, ctx.params, prompts=False)}
+        if checkpoint != "original":
+            params["checkpoint"] = checkpoint
         base_frac = MODEL_SHARE * i / len(streams)
         span = MODEL_SHARE / len(streams)
         r = Run(ctx, base, params)
@@ -309,7 +318,7 @@ def run(ctx, plugin_dir: Path) -> dict:
 
     if ctx.params.get("import_result", True):
         ctx.progress(0.97, "importing the tracks")
-        result.update(import_xml(ctx, cid, per_stream, cats))
+        result.update(import_xml(ctx, cid, per_stream, cats, checkpoint=checkpoint))
     else:
         result["message"] = (f"{len(done)} annotated, {len(skipped)} reused, "
                              f"{len(failed)} failed — XML in {out_dir}")
@@ -317,7 +326,7 @@ def run(ctx, plugin_dir: Path) -> dict:
 
 
 # ---------------------------------------------------------------- importing
-def import_xml(ctx, cid: int, per_stream: dict, cats) -> dict:
+def import_xml(ctx, cid: int, per_stream: dict, cats, *, checkpoint: str) -> dict:
     """The XML into a mask layer, `provenance="model"`.
 
     Reusing `cvat_xml.parse_tracks` rather than copying it: this file is CVAT
@@ -336,6 +345,7 @@ def import_xml(ctx, cid: int, per_stream: dict, cats) -> dict:
         cid, key=key, name=str(ctx.params.get("layer_name") or "SAM auto"),
         type="mask.rle", provenance="model", replace=bool(ctx.params.get("replace_layer", True)),
         config={"generator": "sam3_auto_annotator",
+                "checkpoint": checkpoint,
                 "prompts": [{"prompt": p, "label": l} for p, l in cats],
                 "stride": int(ctx.params.get("frame_stride") or 1)})
     total, n_tracks = 0, 0
