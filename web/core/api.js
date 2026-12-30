@@ -154,7 +154,7 @@ export class Api {
       };
       const modelJob = path === '/api/jobs' && ['sam', 'actions'].includes(body?.plugin);
       if (method === 'POST' && (modelJob || path === '/api/model-session/finish' ||
-                               /^\/api\/p\/sam\/\d+\/interact$/.test(path))) {
+                               /^\/api\/p\/sam\/\d+\/(?:interact|jobs\/(?:track|auto))$/.test(path))) {
         this.modelTab ??= modelTabId();
         init.headers['X-Quorum-Tab'] = await this.modelTab;
       }

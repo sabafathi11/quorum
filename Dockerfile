@@ -44,6 +44,7 @@ RUN pip install --no-cache-dir "fastapi>=0.110" "uvicorn[standard]>=0.27" "numpy
 COPY quorum/ ./quorum/
 COPY web/ ./web/
 COPY plugins/ ./plugins/
+COPY integrations/replicate/bridge.py ./integrations/replicate/bridge.py
 COPY docker/ ./docker/
 RUN chmod +x docker/entrypoint.sh
 

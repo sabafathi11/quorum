@@ -62,6 +62,9 @@ export default {
       timing: null,
       busy: false,
       checkpoint: 'original',
+      backend: 'local',
+      deployment: null,
+      configuredReplicate: false,
       useRoi: true,
       useBox: true,          // seed the model with the selected track's box
       label: 'person',       // what a track created from scratch is called
@@ -73,6 +76,13 @@ export default {
 
     const capture = () => ctx.store.get('capture');
     const streamOf = (key) => (capture()?.streams || []).find((s) => s.key === key);
+    const backend = () => S.backend === 'replicate' ? S.deployment
+      : S.backend === 'configured' ? null : 'local';
+    const checkpoint = () => S.backend === 'local' ? S.checkpoint : 'original';
+    const submit = (kind, params, selection = backend()) =>
+      ctx.call(`/${params.capture_id}/jobs/${kind}`, {
+        method: 'POST', body: { params, backend: selection },
+      });
 
     // ------------------------------------------------------------- geometry
     // Capture space -> that camera's own pixels. The server is never told how
@@ -184,8 +194,9 @@ export default {
       try {
         const r = await ctx.call(`/${cap.id}/interact`, {
           method: 'POST', quiet: true,
+          timeout: S.backend === 'replicate' ? 310000 : undefined,
           body: { stream: S.stream, frame: S.captureFrame, stream_frame: S.streamFrame,
-                  pos, neg, bbox, roi: S.useRoi, checkpoint: S.checkpoint },
+                  pos, neg, bbox, roi: S.useRoi, checkpoint: checkpoint(), backend: backend() },
         });
         if (request !== S.request) return;
         S.preview = r.payload;
@@ -322,11 +333,11 @@ export default {
       }
       const cap = capture();
       const from = streamFrameNow(t.stream);
-      const { job } = await ctx.job('track', {
+      const { job } = await submit('track', {
         capture_id: cap.id, stream: t.stream, key: t.key, frame: from,
         count: ctx.store.get('samCount') || 60,
         stride: ctx.store.get('samStride') || 1,
-        backward, roi: S.useRoi, checkpoint: S.checkpoint,
+        backward, roi: S.useRoi, checkpoint: checkpoint(),
       });
       app().watchJob(job, async (j) => {
         if (j.state === 'done') {
@@ -417,9 +428,63 @@ export default {
     // button: the one moment the cache is wrong is the minute after somebody
     // deploys the function, and that is exactly when somebody is looking.
     const loadStatus = async (fresh = false) => {
-      try { S.status = await ctx.call(`/status${fresh ? '?fresh=1' : ''}`, { quiet: true }); }
-      catch (e) { S.status = { endpoint: { ok: false, why: e.message || String(e) } }; }
+      const mode = S.backend;
+      if (mode === 'replicate') return;
+      const query = new URLSearchParams();
+      if (mode === 'local') query.set('local', '1');
+      if (fresh) query.set('fresh', '1');
+      let status;
+      try { status = await ctx.call(`/status?${query}`, { quiet: true }); }
+      catch (e) { status = { endpoint: { ok: false, why: e.message || String(e) } }; }
+      if (S.backend !== mode) return;
+      S.status = status;
+      S.configuredReplicate = !!status.configured_replicate;
       app().renderInspector();
+    };
+
+    const setBackend = (mode) => {
+      S.backend = mode;
+      S.status = null;
+      promptChanged();
+      loadStatus();
+    };
+
+    const configureReplicate = async () => {
+      const deployment = ctx.h('input', { class: 'txt', type: 'text', autocomplete: 'off',
+        placeholder: 'https://replicate.com/deployments/owner/name', 'aria-label': 'Deployment URL' });
+      deployment.value = S.deployment?.deployment || '';
+      const token = ctx.h('input', { class: 'txt', type: 'password', autocomplete: 'off',
+        'aria-label': 'Replicate API token' });
+      const error = ctx.h('div', { class: 'hint', role: 'status' });
+      let checking = false;
+      const selection = await ctx.ui.modal({
+        title: 'Connect to a Replicate SAM deployment', ok: 'Connect',
+        content: [
+          ctx.h('label', { class: 'field' }, 'Deployment URL', deployment),
+          ctx.h('label', { class: 'field' }, 'API token', token),
+          ctx.h('div', { class: 'hint' }, 'Replicate receives video frames or the source video when you run SAM. The token is kept in this tab until you reload.'),
+          error,
+        ],
+        onOk: async () => {
+          if (checking) return false;
+          checking = true;
+          error.textContent = 'Checking deployment access…';
+          const entry = { deployment: deployment.value.trim(), token: token.value.trim() };
+          try {
+            const result = await ctx.call('/replicate/check', { method: 'POST', body: entry, quiet: true });
+            return { ...entry, deployment: result.deployment };
+          } catch (e) {
+            error.textContent = e.message;
+            return false;
+          } finally {
+            checking = false;
+          }
+        },
+      });
+      if (selection) {
+        S.deployment = selection;
+        setBackend('replicate');
+      }
     };
     const loadRuns = async () => {
       const cap = capture();
@@ -439,13 +504,17 @@ export default {
       const spec = { ...autoSpec() };
       delete spec.capture_id;                   // it is the capture you are in
       delete spec.checkpoint;                   // the SAM workspace sets the checkpoint
-      const checkpoint = S.checkpoint;
+      const model = checkpoint();
+      const selection = backend();
+      const cid = capture().id;
       const f = ctx.ui.form(spec, S.autoDefaults);
       const go = await ctx.ui.modal({
         title: 'Auto-annotate from text prompts', ok: 'Start', wide: true,
         content: [
-          S.status?.checkpoints?.length > 1 || checkpoint !== 'original'
-            ? ctx.h('div', { class: 'hint' }, `Using ${CHECKPOINT_LABELS[checkpoint]}`) : null,
+          selection && typeof selection === 'object'
+            ? ctx.h('div', { class: 'hint' }, `Using Replicate deployment ${selection.deployment}`)
+            : S.backend === 'local' && S.status?.checkpoints?.length > 1
+              ? ctx.h('div', { class: 'hint' }, `Using ${CHECKPOINT_LABELS[model]}`) : null,
           ctx.h('div', { class: 'hint' },
             'Each prompt adds GPU time. All labels land in one layer. '
             + 'The GPU processes one video at a time.'),
@@ -454,7 +523,7 @@ export default {
       });
       if (!go) return;
       S.autoDefaults = { ...f.values };
-      const { job } = await ctx.job('auto', { ...f.values, capture_id: capture().id, checkpoint });
+      const { job } = await submit('auto', { ...f.values, capture_id: cid, checkpoint: model }, selection);
       ctx.toast('Auto-annotating', 'Follow progress here or in Jobs.');
       app().watchJob(job, async (j) => {
         await loadRuns();
@@ -468,9 +537,26 @@ export default {
       const h = ctx.h;
       const t = target();
       const st = S.status || {};
+      const directReplicate = S.backend === 'replicate';
+      const backendSelect = h('select', { id: 'sam-backend', class: 'sel', onchange: (e) => {
+        const mode = e.target.value;
+        if (mode === 'replicate' && !S.deployment) {
+          e.target.value = S.backend;
+          configureReplicate();
+        } else setBackend(mode);
+      } },
+      h('option', { value: 'local' }, '3090 server'),
+      h('option', { value: 'replicate' }, 'Replicate'),
+      S.configuredReplicate ? h('option', { value: 'configured' }, 'Server-configured Replicate') : null);
+      backendSelect.value = S.backend;
+      const backendPicker = h('div', { class: 'field' },
+        h('label', { for: backendSelect.id }, 'SAM backend'), backendSelect,
+        directReplicate ? h('div', { class: 'row' },
+          h('span', { class: 'grow' }, S.deployment.deployment),
+          h('button', { class: 'btn sm', onclick: configureReplicate }, 'Change deployment')) : null);
       const checkpoints = st.checkpoints || [];
       let modelPicker = null;
-      if (checkpoints.length > 1 || S.checkpoint !== 'original') {
+      if (S.backend === 'local' && (checkpoints.length > 1 || S.checkpoint !== 'original')) {
         const select = h('select', { id: 'sam-checkpoint', class: 'sel', onchange: (e) => {
           S.checkpoint = e.target.value;
           promptChanged();
@@ -500,8 +586,9 @@ export default {
 
       const prompt = ctx.ui.panel('Prompt', [
         h('div', {},
-          chip(st.endpoint?.ok ? 'endpoint up' : 'endpoint down',
-               st.endpoint?.ok, st.endpoint?.why || st.url),
+          directReplicate ? chip('Replicate connected', true, S.deployment.deployment)
+            : st.endpoint ? chip(st.endpoint.ok ? 'endpoint up' : 'endpoint down',
+                                 st.endpoint.ok, st.endpoint.why || st.url) : null,
           st.ffmpeg === false ? chip('no ffmpeg', false, 'a frame cannot be read out of a video') : null,
           S.timing ? h('span', { class: 'tag' }, `${S.timing.frame}+${S.timing.model} ms`) : null),
         h('div', { class: 'hint' },
@@ -562,7 +649,8 @@ export default {
         // What is worth saying twice is what it is *holding*: on a shared card
         // that is the number somebody wants before starting an hours-long run.
         h('div', {},
-          chip(st.endpoint?.ok ? 'service up' : 'service down', st.endpoint?.ok, st.endpoint?.why),
+          !directReplicate && st.endpoint
+            ? chip(st.endpoint.ok ? 'service up' : 'service down', st.endpoint.ok, st.endpoint.why) : null,
           st.vram?.total ? h('span', { class: 'tag' },
             `${(st.vram.free / 1024).toFixed(1)} GB GPU free`) : null,
           st.busy ? h('span', { class: 'tag warn', title: st.job || '' }, 'busy') : null),
@@ -574,12 +662,12 @@ export default {
           h('button', { class: 'btn sm primary', onclick: runAuto },
             'Run the auto-annotator…'),
           h('span', { class: 'grow' }),
-          h('button', {
+          !directReplicate ? h('button', {
             class: 'btn sm',
             title: 'Ask the server again — after deploying the function, or to pick up '
                    + 'a run somebody else started',
             onclick: async () => { await Promise.all([loadStatus(true), loadRuns()]); },
-          }, 'recheck')),
+          }, 'recheck') : null),
         live.length ? h('div', {}, ...live.map((j) => h('div', { style: { marginTop: '6px' } },
           h('div', { class: 'row' },
             h('span', { class: 'k grow mono' }, j.kind),
@@ -594,7 +682,8 @@ export default {
           h('div', { class: 'hint', style: { margin: '8px 0 4px' } }, 'Produced'),
           h('div', { class: 'list' }, ...files.map((f) => h('div', { class: 'item' },
             h('span', { class: 'k grow mono' }, f.name),
-            f.checkpoint === 'people_r8' ? h('span', { class: 'tag' }, 'People R8') : null,
+            f.deployment || f.checkpoint === 'people_r8'
+              ? h('span', { class: 'tag' }, f.deployment || 'People R8') : null,
             f.partial ? h('span', { class: 'tag bad', title: 'a run that exited nonzero' }, 'partial') : null,
             h('span', { class: 'hint' }, `${(f.size / 1e6).toFixed(1)} MB`))))) : null,
         freezes.length ? h('div', {},
@@ -602,7 +691,8 @@ export default {
             'Discontinuities — no track identity is carried across one'),
           h('div', { class: 'list' }, ...freezes.map((f) => h('div', { class: 'item' },
             h('span', { class: 'k grow mono' }, f.stream),
-            f.checkpoint === 'people_r8' ? h('span', { class: 'tag' }, 'People R8') : null,
+            f.deployment || f.checkpoint === 'people_r8'
+              ? h('span', { class: 'tag' }, f.deployment || 'People R8') : null,
             h('span', { class: 'hint' },
               `${f.seconds_lost}s lost · ${f.dropped} holes · ${f.repeated} stalls · `
               + `${f.segments} segments`))))) : null,
@@ -611,7 +701,7 @@ export default {
           + 'touches masks you edited.'),
       ], { id: 'sam-auto' });
 
-      return h('div', {}, modelPicker, prompt, propagatePanel, autoPanel);
+      return h('div', {}, backendPicker, modelPicker, prompt, propagatePanel, autoPanel);
     });
   },
 };

@@ -588,6 +588,82 @@ def test_a_new_track_key_is_free_in_every_layer_and_in_the_log():
             "keys are per stream"
 
 
+def test_ui_replicate_requests_route_all_sam_operations_without_saving_credentials():
+    import base64
+    import gzip
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+    from integrations.replicate import bridge
+    from quorum.api.app import create_app
+
+    token = "r8_example_secret"
+    backend = {"deployment": "https://replicate.com/deployments/lab/sam", "token": token}
+    one = {"type": "mask", "points": [0, 16, 1, 2, 4, 5]}
+    calls = []
+
+    def predict(deployment, credential, body, timeout, *, kind, video=None, cancel=None):
+        assert (deployment, credential, kind) == ("lab/sam", token, "sam")
+        if video is not None:
+            calls.append("auto")
+            assert video.is_file()
+            return {"xml": base64.b64encode(gzip.compress(b"<annotations/>")).decode()}
+        if "images" in body:
+            calls.append("track")
+            return {"shapes": [[one] * len(body["images"])]}
+        calls.append("interact")
+        return {"shapes": [one]}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = Config(data_dir=root, db_path=root / "quorum.db", blob_dir=root / "blobs",
+                     upload_dir=root / "uploads", cache_dir=root / "cache",
+                     plugins={"sam": {"url": "http://127.0.0.1:1"}})
+        app = create_app(cfg)
+        host = app.state.host
+        video = root / "vfr.mp4"
+        shutil.copyfile(_make_vfr(), video)
+        cid, _ = _capture(host, video, probe.timestamps(video)[:24])
+        path = f"/api/p/sam/{cid}"
+        deployment_cls = sys.modules["quorum_plugins.sam.replicate_backend"].Deployment
+        try:
+            with TestClient(app) as api, patch.object(bridge, "prediction", predict):
+                with patch.object(deployment_cls, "check") as check:
+                    response = api.post("/api/p/sam/replicate/check", json=backend)
+                    assert response.json() == {"deployment": "lab/sam"}
+                    check.assert_called_once()
+                    invalid = api.post("/api/p/sam/replicate/check", json={
+                        **backend, "deployment": "https://example.org/deployments/lab/sam",
+                    })
+                    assert invalid.status_code == 400
+                    assert check.call_count == 1
+
+                preview = api.post(f"{path}/interact", json={
+                    "stream": "cam1", "frame": 2, "pos": [[3, 4]], "backend": backend,
+                })
+                assert preview.status_code == 200, preview.text
+                assert preview.json()["payload"]["box"] == [1, 2, 4, 4]
+
+                receipts = []
+                for kind, params in (
+                    ("track", {"stream": "cam1", "key": "7", "frame": 2, "count": 2}),
+                    ("auto", {"prompts": "person", "import_result": False}),
+                ):
+                    response = api.post(f"{path}/jobs/{kind}", json={"backend": backend, "params": params})
+                    assert response.status_code == 200, response.text
+                    receipts.append(response.json()["job"]["id"])
+                host.jobs.pool.shutdown(wait=True)
+                for jid in receipts:
+                    job = host.jobs.get(jid)
+                    assert job["state"] == "done", job
+                    assert token not in json.dumps(job)
+                assert sorted(calls) == ["auto", "interact", "track"]
+                assert (root / "sam_auto" / str(cid) / "replicate/lab/sam/cam1.xml").is_file()
+                assert api.get(f"{path}/runs").json()["files"][0]["deployment"] == "lab/sam"
+        finally:
+            host.jobs.pool.shutdown(wait=True)
+
+
 # ---------------------------------------------------------------------- main
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items())

@@ -93,6 +93,7 @@ class Sam:
         self.timeout = float(timeout)
         self.model_work = None
         self.checkpoint = "original"
+        self.predict = None
         # Only the readiness probe uses this. It is short because a *down*
         # endpoint costs it on every check and a dead workspace should say so
         # quickly — but "short" is a LAN's opinion. A service reached across a
@@ -102,6 +103,8 @@ class Sam:
 
     # -- transport ---------------------------------------------------------
     def post(self, payload: dict, timeout: float | None = None) -> dict:
+        if self.predict is not None:
+            return self.predict(payload, timeout or self.timeout)
         if not self.url:
             raise SamError(
                 "no SAM endpoint is configured — set [plugins.sam] url in quorum.toml "

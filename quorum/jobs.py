@@ -32,7 +32,8 @@ class JobRunner:
 
     # -- api -----------------------------------------------------------------
     def submit(self, plugin_id: str, kind: str, params: dict,
-               capture_id: int | None, actor: str, model_session: str | None = None) -> dict:
+               capture_id: int | None, actor: str, model_session: str | None = None,
+               *, runtime=None) -> dict:
         plugin = self.host.plugins.get(plugin_id)
         if plugin is None or kind not in plugin.jobs:
             raise KeyError(f"no job {plugin_id}.{kind}")
@@ -48,6 +49,7 @@ class JobRunner:
                        params=json.dumps(params), state="queued", progress=0.0, message="",
                        result="{}", actor=actor, created=t, updated=t)
         ctx = JobContext(self.host, plugin, jid, params, capture_id, actor)
+        ctx.runtime = runtime
         if (plugin_id, kind) in MODEL_JOBS:
             ctx.model_work = self.host.model_sessions.begin(model_session, SERVICES[plugin_id])
         with self.lock:

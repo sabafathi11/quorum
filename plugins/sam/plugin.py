@@ -55,6 +55,7 @@ from fastapi import Body, Depends, HTTPException, Request
 
 from quorum import probe
 from quorum.api.deps import current_user
+from quorum.jobs import Blocked
 from quorum.model_backend import replicate_url
 from quorum.model_sessions import request_session
 from quorum.sdk import Plugin, Tool
@@ -98,10 +99,11 @@ def _load(name: str):
 client = _load("client")
 frames = _load("frames")
 auto = _load("auto")
+replicate = _load("replicate_backend")
 
 
 # ----------------------------------------------------------------- settings
-def endpoint(plugin_or_ctx) -> "client.Sam":
+def endpoint(plugin_or_ctx, *, local=False) -> "client.Sam":
     settings = getattr(plugin_or_ctx, "settings", None)
 
     def setting(key, default):
@@ -109,7 +111,7 @@ def endpoint(plugin_or_ctx) -> "client.Sam":
             return settings(key, default)
         return (settings or {}).get(key, default)
 
-    url = replicate_url("sam") or os.environ.get("SAM_URL") or ""
+    url = (None if local else replicate_url("sam")) or os.environ.get("SAM_URL") or ""
     if not url:
         url = setting("url", "") or DEFAULT_URL
     # How long the readiness probe waits. The default suits a service on the
@@ -199,9 +201,7 @@ def _track_in_batches(ctx, sam, jpegs: list[bytes], seed: dict,
 
 
 # ---------------------------------------------------------------- readiness
-# Both checks are memoised: readiness is answered on every capture open and
-# before every job submission, and neither a TCP connect nor `docker info`
-# belongs on that path several times a second.
+# Endpoint checks are shared across status requests.
 _CACHE: dict[tuple[str, str], tuple[float, object]] = {}
 
 
@@ -219,26 +219,8 @@ def _cached(key: tuple[str, str], ttl: float, fn):
 
 @PLUGIN.readiness
 def ready(host, capture_id):
-    """What is missing, scoped to what it actually stops.
-
-    Everything here needs the service, because the service *is* the model.
-    ffmpeg is separate and narrower: it reads a frame out of a video, which the
-    interactor and the tracker need and the auto-annotator does not (the
-    pipeline decodes its own). So the reasons are still scoped rather than
-    collapsed into one sentence about the plugin.
-    """
+    """Check shared requirements. Endpoint availability depends on the request."""
     out = []
-    sam = endpoint(host.plugins["sam"])
-    alive, why = _cached(("alive", sam.url), 20.0, sam.alive)
-    if not alive:
-        # One endpoint now gates everything, because there is one model behind
-        # it: the interactor, the tracker and the auto-annotator all run in the
-        # service's process. That is the whole point of having merged them.
-        out.append({
-            "why": f"the SAM service is not answering — {why}",
-            "fix": "Start it (plugins/sam/service) and put this server on the same "
-                   "docker network, then set [plugins.sam] url or SAM_URL.",
-            "tools": ["sam"], "jobs": ["track", "auto"]})
     if not probe.have_ffmpeg():
         out.append({"why": "ffmpeg is not on PATH, so a frame cannot be read out of a video",
                     "fix": "Install ffmpeg on this server.",
@@ -247,7 +229,7 @@ def ready(host, capture_id):
 
 
 @PLUGIN.route.get("/status")
-def status(request: Request, fresh: bool = False,
+def status(request: Request, fresh: bool = False, local: bool = False,
            user: dict = Depends(current_user)):
     """Everything the panel needs to say what will and will not work, and why.
 
@@ -262,7 +244,7 @@ def status(request: Request, fresh: bool = False,
     recheck button, for the minute after somebody deploys the function.
     """
     host = request.app.state.host
-    sam = endpoint(host.plugins["sam"])
+    sam = endpoint(host.plugins["sam"], local=True) if local else endpoint(host.plugins["sam"])
     if fresh:
         _CACHE.pop(("alive", sam.url), None)
         _CACHE.pop(("health", sam.url), None)
@@ -277,8 +259,9 @@ def status(request: Request, fresh: bool = False,
         "busy": health.get("busy", False),
         "job": health.get("job"),
         "max_objects": health.get("max_objects"),
+        "configured_replicate": bool(replicate_url("sam")),
         "checkpoints": [name for name in CHECKPOINTS if name in health.get("checkpoints", [])]
-                       if not replicate_url("sam") else [],
+                       if local or not replicate_url("sam") else [],
         "ffmpeg": probe.have_ffmpeg(),
     }
 
@@ -293,20 +276,79 @@ def _health(sam) -> dict:
     return health if isinstance(health, dict) else {}
 
 
-def _checkpoint(params) -> str:
+def _checkpoint(params, backend=None) -> str:
     name = params.get("checkpoint", "original")
     if name not in CHECKPOINTS:
         raise ValueError("unknown SAM checkpoint (use original or people_r8)")
-    if name != "original" and replicate_url("sam"):
+    if name != "original" and (isinstance(backend, replicate.Deployment)
+                              or (backend is None and replicate_url("sam"))):
         raise ValueError("People R8 requires a local SAM service")
     return name
 
 
-def _select_checkpoint(sam, params):
-    name = _checkpoint(params)
+def _select_checkpoint(sam, params, backend=None):
+    name = _checkpoint(params, backend)
     if name != "original" and name not in _health(sam).get("checkpoints", []):
         raise client.SamError("People R8 is unavailable on this SAM service")
     sam.checkpoint = name
+
+
+def _backend(value):
+    if value is None or value == "local":
+        return value
+    try:
+        return replicate.Deployment.parse(value)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+def _sam(plugin, backend, *, cancel=None):
+    if backend is None:
+        return endpoint(plugin)
+    if backend == "local":
+        return endpoint(plugin, local=True)
+    sam = client.Sam("")
+
+    def predict(payload, timeout):
+        try:
+            return backend.predict(payload, timeout, cancel)
+        except replicate.ERRORS as e:
+            raise client.SamError(backend.error(e)) from None
+
+    sam.predict = predict
+    return sam
+
+
+@PLUGIN.route.post("/replicate/check")
+def check_replicate(body: dict = Body(...), user: dict = Depends(current_user)):
+    deployment = _backend(body)
+    try:
+        deployment.check()
+    except replicate.ERRORS as e:
+        raise HTTPException(502, deployment.error(e)) from None
+    return {"deployment": deployment.name}
+
+
+@PLUGIN.route.post("/{capture_id}/jobs/{kind}")
+def submit_sam_job(capture_id: int, kind: str, request: Request, body: dict = Body(...),
+                   user: dict = Depends(current_user)):
+    if kind not in ("track", "auto"):
+        raise HTTPException(404, "unknown SAM job")
+    backend = _backend(body.get("backend"))
+    params = body.get("params") or {}
+    if not isinstance(params, dict):
+        raise HTTPException(400, "SAM parameters must be an object")
+    # Only model parameters are stored in the job record.
+    fields = next(job.params for job in PLUGIN.job_kinds if job.kind == kind)
+    params = {k: v for k, v in params.items() if k in fields}
+    params["capture_id"] = capture_id
+    host = request.app.state.host
+    session = None if isinstance(backend, replicate.Deployment) else request_session(request, user)
+    try:
+        job = host.jobs.submit("sam", kind, params, capture_id, user["name"], session, runtime=backend)
+    except Blocked as e:
+        raise HTTPException(409, str(e)) from e
+    return {"job": job}
 
 
 # --------------------------------------------------------------- interactor
@@ -314,15 +356,17 @@ def _select_checkpoint(sam, params):
 def interact(capture_id: int, request: Request, body: dict = Body(...),
              user: dict = Depends(current_user)):
     host = request.app.state.host
-    work = host.model_sessions.begin(request_session(request, user), "sam")
+    backend = _backend(body.get("backend"))
+    work = (None if isinstance(backend, replicate.Deployment)
+            else host.model_sessions.begin(request_session(request, user), "sam"))
     try:
-        return interact_mask(host, capture_id, body, work)
+        return interact_mask(host, capture_id, body, work, backend=backend)
     finally:
         if work:
             work.close()
 
 
-def interact_mask(host, capture_id, body, work):
+def interact_mask(host, capture_id, body, work, *, backend=None):
     """Points in, one mask out. Writes nothing.
 
     Coordinates are that **stream's own pixels** — the browser divides out the
@@ -330,9 +374,9 @@ def interact_mask(host, capture_id, body, work):
     the cell, and a plugin that had to be told the zoom level would be wrong
     the moment somebody resized a window.
     """
-    sam = endpoint(host.plugins["sam"])
+    sam = _sam(host.plugins["sam"], backend)
     try:
-        _select_checkpoint(sam, body)
+        _select_checkpoint(sam, body, backend)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     except client.SamError as e:
@@ -340,6 +384,8 @@ def interact_mask(host, capture_id, body, work):
     sam.model_work = work
     st = _stream(host.db, capture_id, str(body.get("stream", "")))
     src = _source(st)
+    if isinstance(backend, replicate.Deployment) and not host.cfg.is_media_allowed(src):
+        raise HTTPException(400, "Media file is outside Quorum's media roots")
     pos = [[float(p[0]), float(p[1])] for p in (body.get("pos") or [])]
     neg = [[float(p[0]), float(p[1])] for p in (body.get("neg") or [])]
     bbox = body.get("bbox") or None
@@ -372,7 +418,8 @@ def interact_mask(host, capture_id, body, work):
             jpeg,
             pos=[[p[0] - ox, p[1] - oy] for p in pos],
             neg=[[p[0] - ox, p[1] - oy] for p in neg],
-            bbox=([bbox[0] - ox, bbox[1] - oy, bbox[2] - ox, bbox[3] - oy] if bbox else None))
+            bbox=([bbox[0] - ox, bbox[1] - oy, bbox[2] - ox, bbox[3] - oy] if bbox else None),
+            timeout=300 if isinstance(backend, replicate.Deployment) else 120)
     except client.SamError as e:
         raise HTTPException(502, str(e))
     # The RLE is relative to its own box, so putting the crop back is arithmetic
@@ -477,14 +524,16 @@ def track(ctx):
     decision ("carry this forward"), and taking it back should be one keystroke.
     """
     host = ctx.host
-    sam = endpoint(ctx.plugin)
-    _select_checkpoint(sam, ctx.params)
+    sam = _sam(ctx.plugin, ctx.runtime, cancel=ctx._cancel)
+    _select_checkpoint(sam, ctx.params, ctx.runtime)
     sam.model_work = ctx.model_work
     cid = int(ctx.params["capture_id"])
     skey = str(ctx.params["stream"])
     key = str(ctx.params["key"])
     st = _stream(ctx.db, cid, skey)
     src = _source(st)
+    if isinstance(ctx.runtime, replicate.Deployment) and not ctx.cfg.is_media_allowed(src):
+        raise ValueError("Media file is outside Quorum's media roots")
     seed, label = _seed(host, cid, skey, key, int(ctx.params["frame"]))
 
     n = max(1, int(ctx.params.get("count") or 60))
@@ -587,7 +636,10 @@ def track(ctx):
                 "the same model the interactor uses: one camera at a time, progress per "
                 "window, and cancel stops it at the next window.")
 def auto_annotate(ctx):
-    return auto.run(ctx, checkpoint=_checkpoint(ctx.params))
+    backend = ctx.runtime
+    deployment = backend if isinstance(backend, replicate.Deployment) else None
+    return auto.run(ctx, checkpoint=_checkpoint(ctx.params, backend),
+                    local=backend == "local", deployment=deployment)
 
 
 @PLUGIN.route.get("/{capture_id}/runs")
@@ -601,16 +653,23 @@ def runs(capture_id: int, request: Request, user: dict = Depends(current_user)):
     host = request.app.state.host
     files = []
     freezes = []
-    for checkpoint in CHECKPOINTS:
-        d = auto.output_dir(host.cfg.data_dir, capture_id, checkpoint)
+    root = auto.output_dir(host.cfg.data_dir, capture_id, "original")
+    sources = [(auto.output_dir(host.cfg.data_dir, capture_id, name), name, None)
+               for name in CHECKPOINTS]
+    sources.extend((d, "original", f"{d.parent.name}/{d.name}")
+                   for d in sorted((root / "replicate").glob("*/*")) if d.is_dir())
+    for d, checkpoint, deployment in sources:
+        model = {"checkpoint": checkpoint}
+        if deployment:
+            model["deployment"] = deployment
         for f in sorted(d.glob("*.xml")):
             files.append({"stream": f.stem, "name": f.name, "size": f.stat().st_size,
-                          "modified": f.stat().st_mtime, "checkpoint": checkpoint})
+                          "modified": f.stat().st_mtime, **model})
         for f in sorted(d.glob("*.xml.PARTIAL")):
             files.append({"stream": f.name.split(".")[0], "name": f.name,
-                          "size": f.stat().st_size, "modified": f.stat().st_mtime, "checkpoint": checkpoint,
+                          "size": f.stat().st_size, "modified": f.stat().st_mtime, **model,
                           "partial": True})
-        freezes.extend({**f, "checkpoint": checkpoint} for f in auto.freeze_summary(d))
+        freezes.extend({**f, **model} for f in auto.freeze_summary(d))
     jobs = [j for j in host.jobs.list(capture_id, 40) if j["plugin"] == "sam"]
     return {"files": files, "freezes": freezes, "jobs": jobs,
             "dir": str(auto.output_dir(host.cfg.data_dir, capture_id, "original"))}

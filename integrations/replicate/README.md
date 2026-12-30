@@ -47,6 +47,19 @@ has an XML result.
 
 ## Use the optional backend
 
+In Quorum's **SAM** workspace, choose **Replicate** under **SAM backend**.
+Enter the URL of a Quorum-compatible SAM deployment and your Replicate API
+token. **Connect** checks deployment access before sending any media. The
+token stays in this browser tab until reload. Choose **3090 server** to switch
+back and use the local SAM checkpoint picker.
+
+This choice applies to SAM previews, propagation, and auto-annotation. For
+direct Replicate auto-annotation of videos over 99 MB, configure
+`REPLICATE_SAM_VIDEO_BUCKET` and install `boto3` in the Quorum server's Python
+environment. Auto-annotation XML is cached per deployment.
+
+### Server-configured bridges
+
 Set a Replicate API token in the environment of each bridge process; do not put
 it in Quorum settings or commit it. In two terminals on the Quorum machine:
 

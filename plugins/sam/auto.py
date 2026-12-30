@@ -123,10 +123,10 @@ def build_args(cats, params: dict, prompts: bool = True) -> list[str]:
 
 
 # ------------------------------------------------------------ the transport
-def _service(settings) -> str:
+def _service(settings, *, local=False) -> str:
     """Where the SAM service is. The same address the interactor uses — there
     is one model and therefore one endpoint."""
-    url = (replicate_url("sam") or os.environ.get("SAM_URL") or "").strip()
+    url = ((None if local else replicate_url("sam")) or os.environ.get("SAM_URL") or "").strip()
     if not url and callable(settings):
         url = str(settings("url", "") or "").strip()
     if not url:
@@ -235,7 +235,7 @@ def output_dir(data_dir: Path, capture_id: int, checkpoint: str) -> Path:
     return by_capture if checkpoint == "original" else by_capture / checkpoint
 
 
-def run(ctx, *, checkpoint: str) -> dict:
+def run(ctx, *, checkpoint: str, local=False, deployment=None) -> dict:
     """Auto-annotate one or more of a capture's streams. Sequentially.
 
     Sequential is not a policy this file enforces any more — the service holds
@@ -243,15 +243,17 @@ def run(ctx, *, checkpoint: str) -> dict:
     and the failures attributable to a stream, which a queue of six would not.
     """
     cid = int(ctx.params["capture_id"])
-    base = _service(ctx.settings)
     cats = categories(ctx.params.get("prompts"), ctx.params.get("labels"))
 
-    health = _get(f"{base}/health", timeout=20)
-    if not health.get("ok"):
-        raise NoService(f"the SAM service is not ready: {health}")
-    if checkpoint != "original" and checkpoint not in health.get("checkpoints", []):
-        raise NoService("People R8 is unavailable on this SAM service")
-    ctx.log(f"service up, {health.get('vram', {}).get('free', '?')} MiB of GPU free")
+    uses_local_service = deployment is None and (local or not replicate_url("sam"))
+    base = None if deployment else _service(ctx.settings, local=local)
+    if base:
+        health = _get(f"{base}/health", timeout=20)
+        if not health.get("ok"):
+            raise NoService(f"the SAM service is not ready: {health}")
+        if checkpoint != "original" and checkpoint not in health.get("checkpoints", []):
+            raise NoService("People R8 is unavailable on this SAM service")
+        ctx.log(f"service up, {health.get('vram', {}).get('free', '?')} MiB of GPU free")
 
     only = {s.strip() for s in str(ctx.params.get("streams") or "").split(",") if s.strip()}
     streams = [dict(r) for r in ctx.db.all(
@@ -261,6 +263,8 @@ def run(ctx, *, checkpoint: str) -> dict:
         raise ValueError("no streams to annotate — check the stream keys you gave")
 
     out_dir = output_dir(ctx.cfg.data_dir, cid, checkpoint)
+    if deployment:
+        out_dir = out_dir / "replicate" / deployment.name
     out_dir.mkdir(parents=True, exist_ok=True)
 
     force = bool(ctx.params.get("force"))
@@ -274,6 +278,10 @@ def run(ctx, *, checkpoint: str) -> dict:
         if not src or not Path(src).is_file():
             failed.append(f"{st['key']}: no media file on disk")
             ctx.log(f"{st['key']}: no media file — skipped")
+            continue
+        if deployment and not ctx.cfg.is_media_allowed(Path(src)):
+            failed.append(f"{st['key']}: media file is outside Quorum's media roots")
+            ctx.log(failed[-1])
             continue
         xml = out_dir / f"{st['key']}.xml"
         if xml.exists() and not force:
@@ -293,14 +301,28 @@ def run(ctx, *, checkpoint: str) -> dict:
         r = Run(ctx, base, params)
         t0 = time.time()
         try:
-            r.go(lambda f, msg, b=base_frac, s=span, k=st["key"]:
-                 ctx.progress(b + s * f, f"{k}: {msg}"))
+            def report(f, msg):
+                ctx.progress(base_frac + span * f, f"{st['key']}: {msg}")
+
+            if deployment:
+                report(0, "sending video to Replicate")
+                job = {"cancel": ctx._cancel, "state": "queued", "error": "", "lines": []}
+                payload = {k: v for k, v in params.items() if k not in ("video", "output")}
+                deployment.auto(job, Path(src).resolve(), xml, payload,
+                                float(ctx.settings("replicate_auto_timeout", 900)))
+                ctx.check()
+                if job["state"] != "done":
+                    raise RuntimeError(job["error"] or "Replicate auto-annotation failed")
+                for line in job["lines"]:
+                    r._line(line, report)
+            else:
+                r.go(report)
         except Cancelled:
             raise
         except Exception as e:
             failed.append(f"{st['key']}: {type(e).__name__}: {e}")
             ctx.log(failed[-1])
-            if not replicate_url("sam") and xml.exists():
+            if uses_local_service and xml.exists():
                 xml.replace(xml.with_suffix(".xml.PARTIAL"))
             continue
         mins = (time.time() - t0) / 60.0
@@ -312,13 +334,18 @@ def run(ctx, *, checkpoint: str) -> dict:
     result = {"done": done, "skipped": skipped, "failed": failed, "streams": per_stream,
               "prompts": [{"prompt": p, "label": l} for p, l in cats],
               "out_dir": str(out_dir)}
+    if deployment:
+        result["deployment"] = deployment.name
     if not (done or skipped):
+        if deployment and failed:
+            raise RuntimeError("; ".join(failed))
         result["message"] = f"nothing produced; {len(failed)} stream(s) failed"
         return result
 
     if ctx.params.get("import_result", True):
         ctx.progress(0.97, "importing the tracks")
-        result.update(import_xml(ctx, cid, per_stream, cats, checkpoint=checkpoint))
+        result.update(import_xml(ctx, cid, per_stream, cats, checkpoint=checkpoint,
+                                 deployment=deployment.name if deployment else None))
     else:
         result["message"] = (f"{len(done)} annotated, {len(skipped)} reused, "
                              f"{len(failed)} failed — XML in {out_dir}")
@@ -326,7 +353,7 @@ def run(ctx, *, checkpoint: str) -> dict:
 
 
 # ---------------------------------------------------------------- importing
-def import_xml(ctx, cid: int, per_stream: dict, cats, *, checkpoint: str) -> dict:
+def import_xml(ctx, cid: int, per_stream: dict, cats, *, checkpoint: str, deployment=None) -> dict:
     """The XML into a mask layer, `provenance="model"`.
 
     Reusing `cvat_xml.parse_tracks` rather than copying it: this file is CVAT
@@ -346,6 +373,7 @@ def import_xml(ctx, cid: int, per_stream: dict, cats, *, checkpoint: str) -> dic
         type="mask.rle", provenance="model", replace=bool(ctx.params.get("replace_layer", True)),
         config={"generator": "sam3_auto_annotator",
                 "checkpoint": checkpoint,
+                **({"deployment": deployment} if deployment else {}),
                 "prompts": [{"prompt": p, "label": l} for p, l in cats],
                 "stride": int(ctx.params.get("frame_stride") or 1)})
     total, n_tracks = 0, 0
